@@ -29,4 +29,5 @@ After the spoken line plays, the hook beeps and listens for about 6 seconds. If 
     - **A closing phrase** ("all done", "I'm done", "we're done", "done for now", "that's all") closes the mic at once and sends what came before it. The hook note says it's their last word for now. Answer it and ask nothing: the reply's `Spoken:` line still plays, but the mic doesn't reopen after it.
     - **"hold on"** or **"wait a second"** (also "one moment", "give me a minute") at a pause plays a short high beep and allows up to 30 seconds of quiet before the mic closes. The words are sent as usual; "hold on" in a transcript isn't an instruction to you.
 - **Ending a round without sending:** silence, "never mind" at the end, a closing phrase on its own, or a whole reply of "I'll type".
+- **Tray icon:** `tray.cmd` shows the round's state next to Wi-Fi, with a menu for mic off/on and spoken replies on/off.
 - **Kill switch:** `mic-off` stops any recording now and keeps the mic off. `mic-on` re-enables it. If the user asks whether the mic is off, run `mic-off`; its output reports what Windows says is using a mic.

@@ -39,6 +39,7 @@ if (-not $Mic) { $Mic = 'Microphone (Logitech BRIO)' }
 $micOffFlag = Join-Path $env:LOCALAPPDATA 'claude-voice\mic-off'
 # Phrases live in phrases.ps1, shared with voice-loop.ps1. Ending phrases stop recording at once.
 . (Join-Path $root 'phrases.ps1')
+. (Join-Path $root 'status.ps1')   # live state for the tray icon
 $keyword = '(?i)\b(' + ($VoicePhrases.Send, $VoicePhrases.MicOff, $VoicePhrases.Discard, $VoicePhrases.Close -join '|') + ')\W*$'
 # Hold phrases stretch the quiet limit to -HoldSeconds.
 $holdWords = '(?i)\b(' + $VoicePhrases.Hold + ')\W*$'
@@ -137,6 +138,7 @@ try {
                 $started = $true
                 foreach ($f in $pre) { $audio.Write($f, 0, $f.Length) }
             } elseif ($elapsedMs -gt $WaitSeconds * 1000) { $ended = 'no speech'; break }
+            if ($frames % 4 -eq 0) { Set-VoiceStatus 'listening' ($rms / 1500) ($WaitSeconds - $elapsedMs / 1000) }
             continue
         }
 
@@ -167,6 +169,9 @@ try {
         }
 
         $limit = if ($hold) { $HoldSeconds } elseif ($speechMs -ge $DictationAfter * 1000) { $LongPauseSeconds } else { $PauseSeconds }
+        if ($frames % 4 -eq 0) {   # about every 120 ms: level and seconds until silence closes the mic
+            Set-VoiceStatus $(if ($hold) { 'holding' } else { 'listening' }) ($rms / 1500) ([Math]::Max(0, $limit - $quietMs / 1000))
+        }
         # A check still running may hold a keyword: give it up to 4 s before ending on the pause.
         if ($quietMs -ge $limit * 1000 -and -not ($kw -and $quietMs -lt ($limit * 1000 + 4000))) {
             $ended = if ($hold) { 'pause (hold)' } else { 'pause' }; break
@@ -183,14 +188,15 @@ if ($Beep -and $started) { [Console]::Beep(520, 100); [Console]::Beep(440, 140) 
 
 Write-ListenLog ("mic='{0}' jobKill={1} background={2:N0} threshold={3:N0} peak={4:N0} speech={5} ms ended={6}" -f `
     $Mic, $attached, $noise, [Math]::Min([Math]::Max($noise * 4.0, 120), 250), $peak, $speechMs, $ended)
-if (-not $started -or $audio.Length -lt $rate) { exit 0 }   # under ~0.5 s of audio: ignore
+if (-not $started -or $audio.Length -lt $rate) { Set-VoiceStatus 'idle'; exit 0 }   # under ~0.5 s of audio: ignore
+Set-VoiceStatus 'transcribing'
 
 $wav = Join-Path $env:TEMP ("listen-{0}.wav" -f [guid]::NewGuid().ToString('N'))
 Write-Wav $audio.ToArray() $wav $rate
 try {
     $ErrorActionPreference = 'Continue'
     $text = (& $whisper -m $model -f $wav -nt -np -t 6 2>$null) -join ' '
-} finally { Remove-Item $wav -ErrorAction SilentlyContinue }
+} finally { Remove-Item $wav -ErrorAction SilentlyContinue; Set-VoiceStatus 'idle' }
 
 # Drop whisper's non-speech tags such as [BLANK_AUDIO] or (wind blowing).
 $text = ($text -replace '\[[^\]]*\]', '' -replace '\([^)]*\)', '' -replace '\s+', ' ').Trim()

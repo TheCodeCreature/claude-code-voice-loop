@@ -18,6 +18,8 @@
 #>
 $ErrorActionPreference = 'Stop'
 if ($env:CLAUDE_SPEAK -eq '0') { exit 0 }
+# The tray menu's "Speak replies" switch: this flag mutes everything, like CLAUDE_SPEAK=0.
+if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'claude-voice\speak-off')) { exit 0 }
 
 $logFile = Join-Path $env:TEMP 'claude-voice.log'
 function Write-VoiceLog([string]$msg) {
@@ -53,6 +55,7 @@ if (-not $spoken) { Write-VoiceLog 'start: no Spoken: line'; exit 0 }   # no spo
 $speak  = Join-Path $PSScriptRoot 'speak.ps1'
 $listen = Join-Path $PSScriptRoot 'listen.ps1'
 . (Join-Path $PSScriptRoot 'phrases.ps1')
+. (Join-Path $PSScriptRoot 'status.ps1')   # live state for the tray icon
 $flagDir = Join-Path $env:LOCALAPPDATA 'claude-voice'
 
 # A closing phrase ("all done", "that's all"...) last round: speak this reply, but don't reopen the mic.
@@ -74,6 +77,7 @@ $heard = $null
 try {
     [void]$mutex.WaitOne(120000)
     Write-VoiceLog "speak: $spoken"
+    Set-VoiceStatus $(if ($closing) { 'closing' } else { 'speaking' })
     if (Test-Path -LiteralPath $speak) { & $speak $spoken.Trim() | Out-Null }
     if (-not $closing -and $env:CLAUDE_LISTEN -ne '0' -and (Test-Path -LiteralPath $listen)) {
         Write-VoiceLog 'listen: mic open'
@@ -81,6 +85,7 @@ try {
         Write-VoiceLog "listen: heard [$heard]"
     }
 } finally {
+    Set-VoiceStatus 'idle'
     $mutex.ReleaseMutex(); $mutex.Dispose()
 }
 

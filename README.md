@@ -40,6 +40,24 @@ Phrases count when they come at the **end** of what you say. The lists live in [
 
 **Kill switch:** `mic-off` stops any recording at once and keeps the mic off (Claude's replies are still spoken). It then asks Windows which apps are still using a mic. `mic-on` turns listening back on. Bind `mic-off.cmd` to a hotkey through a Start menu shortcut for a hardware-free off switch.
 
+## Tray icon
+
+`tray.cmd` puts an icon in the notification area, next to Wi-Fi and battery, showing what the voice loop is doing:
+
+| Icon | State | Tooltip |
+|---|---|---|
+| grey mic | ready | Voice loop: ready |
+| speaker | reading Claude's reply | Voice loop: reading Claude's reply |
+| speaker with x | speak-only round (after "all done") | Voice loop: reading reply, mic stays shut |
+| blue mic | listening | Voice loop: listening, closes in 2 s (counts down) |
+| amber pause | holding | Voice loop: holding, closes in 30 s |
+| blue dots | transcribing | Voice loop: transcribing your reply |
+| slashed red mic | mic off | Voice loop: mic off |
+
+Click or right-click it for a menu: turn the mic off or on, switch spoken replies on or off, open the log, test mic levels, or exit. Windows first puts new icons behind the up-arrow, so drag it out onto the taskbar to keep it visible. To start it at sign-in, put a shortcut to `tray.cmd` in `shell:startup`.
+
+The hook and listener write their state to `%LOCALAPPDATA%\claude-voice\live.json` ([`status.ps1`](status.ps1)). The tray only reads that file, so closing or crashing it never affects recording. If a round is cut off (Esc, timeout), the tray sees the writer is gone and goes back to ready.
+
 ## Setup
 
 Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://docs.claude.com/en/docs/claude-code).
@@ -67,6 +85,8 @@ Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://d
 | `CLAUDE_SPEAK=0` | No voice and no mic |
 | `CLAUDE_LISTEN=0` | Speak only, never open the mic |
 | `CLAUDE_MIC` | DirectShow mic name |
+
+The tray menu's "Speak replies" switch does the same as `CLAUDE_SPEAK=0`, without restarting anything: it sets `%LOCALAPPDATA%\claude-voice\speak-off`.
 
 Each step is logged to `%TEMP%\claude-voice.log`, including the mic's background level, trigger threshold, peak, why recording ended, and the transcript.
 
