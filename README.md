@@ -64,7 +64,7 @@ It also pops up by itself when the mic opens, without taking focus from what you
 
 Right-click for the menu: turn the mic off or on, switch spoken replies on or off, switch the teleprompter's pop-up on or off, open the log, test mic levels, or exit. Windows first puts new icons behind the up-arrow, so drag it out onto the taskbar to keep it visible. To start it at sign-in, put a shortcut to `tray.cmd` in `shell:startup`.
 
-The hook and listener write their state to `%LOCALAPPDATA%\claude-voice\live.json` ([`status.ps1`](status.ps1)). The tray only reads that file, so closing or crashing it never affects recording. If a round is cut off (Esc, timeout), the tray sees the writer is gone and goes back to ready. The live transcript costs nothing extra: it comes from the short Whisper pass the listener already runs at each pause to catch keywords, which now covers just the audio since the previous pause.
+The hook and listener write their state to `%LOCALAPPDATA%\claude-voice\live.json` ([`status.ps1`](status.ps1)). The tray only reads that file, so closing or crashing it never affects recording. If a round is cut off (Esc, timeout), the tray sees the writer is gone and goes back to ready. The previews cost CPU only while you speak: about half a second of Whisper per second of talk, on 8 threads, sized to the clip with Whisper's `-ac` option. Keyword detection still uses only the full pass at pauses, so a preview cut off mid-word never triggers "send it".
 ## Setup
 
 Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://docs.claude.com/en/docs/claude-code).

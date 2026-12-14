@@ -46,7 +46,7 @@ if ($RenderFlyout) {
     $f = New-Object VoiceFlyout 1.0
     $wave = 0.1, 0.3, 0.6, 0.9, 0.5, 0.7, 1.0, 0.4, 0.2, 0.6, 0.9, 0.8, 0.3, 0.5, 0.8, 1.0, 0.7, 0.4, 0.2, 0.5, 0.8, 0.6, 0.3, 0.1, 0.3, 0.6, 0.4, 0.7, 0.9, 0.5, 0.3, 0.1, 0.4, 0.8, 0.6, 0.9, 0.7, 0.3, 0.5, 0.8
     $samples = @(
-        @('listening', 1.6, 2, 'Okay, for the release notes, pull the three tickets we closed today', 'and group them by repo, then', ''),
+        @('listening', 1.6, 2, 'Okay, for the release notes,', 'pull the three tickets we closed today and group them by repo', '', 'pull the three tickets we close to day and group'),
         @('holding', 21.4, 30, 'Okay, for the release notes, pull the three tickets we closed today and group them by repo.', 'Hold on.', ''),
         @('transcribing', -1, 0, 'Okay, for the release notes, pull the three tickets we closed today and group them by repo.', 'Then draft the summary. Send it.', ''),
         @('sent', -1, 0, 'Okay, for the release notes, pull the three tickets we closed today and group them by repo. Then draft the summary.', '', 'send it'),
@@ -55,6 +55,7 @@ if ($RenderFlyout) {
     )
     foreach ($smp in $samples) {
         $live = $smp[0] -in 'listening', 'holding'
+        if ($smp.Count -gt 6) { $f.SetState($smp[0], 0, $smp[1], $smp[2], $smp[3], $smp[6], '') }   # earlier preview, so the render shows corrections
         foreach ($l in $wave) { $f.SetState($smp[0], $(if ($smp[0] -eq 'holding') { $l * 0.15 } elseif ($live) { $l } else { 0 }), $smp[1], $smp[2], $smp[3], $smp[4], $smp[5]) }
         $f.SavePng((Join-Path $OutDir "$($smp[0]).png"))
     }

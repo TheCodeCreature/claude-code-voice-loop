@@ -15,9 +15,11 @@
     -DictationAfter seconds), or at -MaxSeconds.
   - Hold: "hold on" / "wait a second" / "one moment" / "give me a minute" at a pause beeps once
     (high) and stretches the quiet limit to -HoldSeconds until an ending phrase or -MaxSeconds.
-  - Keyword check: at each pause of 0.6 s, the last ~5 s are transcribed in the background
+  - Keyword check: at each pause of 0.6 s, the audio since the previous check is transcribed in the background
     while recording continues. If the quiet limit is reached while a check is still running,
     recording waits up to 4 s more for its result, so a keyword said just before a pause counts.
+  - Preview: while you talk, the audio since the last check is re-transcribed about once a second
+    (quick -ac setting) and written to the status file as tentative text for the teleprompter.
   - If %LOCALAPPDATA%\claude-voice\mic-off exists, it never opens the mic (see mic-off / mic-on).
 #>
 param(
@@ -116,6 +118,32 @@ $ended = 'timeout'; $kw = $null; $kwBase = $null; $checkedThisPause = $false; $h
 # Live transcript for the teleprompter: each pause check transcribes the audio since the previous
 # one ($segStart..$kwEnd, in bytes of $audio), so pieces join without gaps or overlaps.
 $segStart = 0; $kwEnd = 0; $liveText = ''; $liveLast = ''; $textJson = '""'; $lastJson = '""'
+# Preview: while you talk, the open piece ($segStart..now) is re-transcribed about every second
+# with a quick setting. It shows as tentative text ($liveLast) that each later preview, and
+# finally the pause check, may correct. The teleprompter highlights what changed.
+$pv = $null; $pvBase = $null; $pvSeg = -1; $pvLastMs = 0
+
+# whisper-cli arguments for a clip of $bytes: -ac sizes the audio window to the clip (Whisper
+# otherwise pads every clip to 30 s), roughly halving the time for short pieces.
+function Get-WhisperArgs([string]$base, [int]$bytes, [int]$threads, [int]$margin) {
+    $ac = [Math]::Min(1500, [Math]::Max(384, [int][Math]::Ceiling($bytes / ($rate * 2) * 50) + $margin))
+    "-m `"$model`" -f `"$base.wav`" -nt -np -t $threads -ac $ac -otxt -of `"$base`""
+}
+function Read-WhisperText([string]$base) {
+    $t = ''; if (Test-Path "$base.txt") { $t = ((Get-Content "$base.txt" -Raw) -replace '\[[^\]]*\]', '' -replace '\([^)]*\)', '' -replace '\s+', ' ').Trim() }
+    Remove-Item "$base.wav", "$base.txt" -ErrorAction SilentlyContinue
+    # A trimmed audio window sometimes makes Whisper repeat the whole text twice: keep one copy.
+    if ($t -match '^(?i)(.{20,}?)[\s,.;!?]*\1\W*$') { $t = $Matches[1].Trim() + $(if ($t -match '[.?!]$') { $t[-1] } else { '' }) }
+    $t
+}
+function Start-Whisper([int]$from, [int]$threads, [int]$margin, [ref]$baseOut, [ref]$endOut) {
+    $all = $audio.ToArray(); $take = $all.Length - $from
+    $clip = New-Object byte[] $take; [Array]::Copy($all, $from, $clip, 0, $take)
+    $base = Join-Path $env:TEMP ("listen-{0}" -f [guid]::NewGuid().ToString('N'))
+    Write-Wav $clip "$base.wav" $rate
+    $baseOut.Value = $base; $endOut.Value = $all.Length
+    Start-Process -FilePath $whisper -PassThru -WindowStyle Hidden -ArgumentList (Get-WhisperArgs $base $take $threads $margin)
+}
 
 try {
     while ($true) {
@@ -150,15 +178,14 @@ try {
 
         # Keyword: a finished background check whose text ends with a keyword stops recording now.
         if ($kw -and $kw.HasExited) {
-            $txt = ''; if (Test-Path "$kwBase.txt") { $txt = ((Get-Content "$kwBase.txt" -Raw) -replace '\[[^\]]*\]', '' -replace '\([^)]*\)', '' -replace '\s+', ' ').Trim() }
-            Remove-Item "$kwBase.wav", "$kwBase.txt" -ErrorAction SilentlyContinue
+            $txt = Read-WhisperText $kwBase
             $kw.Dispose(); $kw = $null
+            # The piece is final: commit it and drop its preview (a preview still running for
+            # this piece is now stale and is ignored when it finishes).
             $segStart = $kwEnd
-            if ($txt -match '\w') {
-                if ($liveLast) { $liveText = ($liveText + ' ' + $liveLast).Trim() }
-                $liveLast = $txt
-                $textJson = ConvertTo-VoiceJson $liveText; $lastJson = ConvertTo-VoiceJson $liveLast
-            }
+            if ($txt -match '\w') { $liveText = ($liveText + ' ' + $txt).Trim() }
+            $liveLast = ''
+            $textJson = ConvertTo-VoiceJson $liveText; $lastJson = '""'
             if ($txt -match $keyword) { $ended = "keyword '$($Matches[1])'"; break }
             if (-not $hold -and $txt -match $holdWords) {
                 $hold = $true
@@ -170,12 +197,20 @@ try {
         # its text feeds the teleprompter, and its ending is checked for phrases.
         if (-not $kw -and -not $checkedThisPause -and $quietMs -ge 600) {
             $checkedThisPause = $true
-            $all = $audio.ToArray(); $kwEnd = $all.Length; $take = $kwEnd - $segStart
-            $tail = New-Object byte[] $take; [Array]::Copy($all, $segStart, $tail, 0, $take)
-            $kwBase = Join-Path $env:TEMP ("listen-kw-{0}" -f [guid]::NewGuid().ToString('N'))
-            Write-Wav $tail "$kwBase.wav" $rate
-            $kw = Start-Process -FilePath $whisper -PassThru -WindowStyle Hidden `
-                -ArgumentList "-m `"$model`" -f `"$kwBase.wav`" -nt -np -t 4 -otxt -of `"$kwBase`""
+            $kw = Start-Whisper $segStart 6 160 ([ref]$kwBase) ([ref]$kwEnd)
+        }
+        # Preview: a finished preview of the current piece becomes its tentative text.
+        if ($pv -and $pv.HasExited) {
+            $ptxt = Read-WhisperText $pvBase
+            $pv.Dispose(); $pv = $null
+            if ($pvSeg -eq $segStart -and $ptxt -match '\w') { $liveLast = $ptxt; $lastJson = ConvertTo-VoiceJson $liveLast }
+        }
+        # Start the next one while you're talking: about once a second, not during a pause check,
+        # and once the piece has at least 0.8 s of audio.
+        if (-not $pv -and -not $kw -and $quietMs -lt 600 -and ($elapsedMs - $pvLastMs) -ge 1000 -and
+            ($audio.Length - $segStart) -ge $rate * 2 * 0.8) {
+            $pvLastMs = $elapsedMs; $pvSeg = $segStart; $pvEnd = 0
+            $pv = Start-Whisper $segStart 8 128 ([ref]$pvBase) ([ref]$pvEnd)
         }
 
         $limit = if ($hold) { $HoldSeconds } elseif ($speechMs -ge $DictationAfter * 1000) { $LongPauseSeconds } else { $PauseSeconds }
@@ -193,6 +228,7 @@ try {
     if (-not $proc.HasExited) { $proc.Kill() }
     $proc.Dispose()
     if ($kw) { if (-not $kw.HasExited) { $kw.Kill() }; $kw.Dispose(); Remove-Item "$kwBase.wav", "$kwBase.txt" -ErrorAction SilentlyContinue }
+    if ($pv) { if (-not $pv.HasExited) { $pv.Kill() }; $pv.Dispose(); Remove-Item "$pvBase.wav", "$pvBase.txt" -ErrorAction SilentlyContinue }
 }
 if ($Beep -and $started) { [Console]::Beep(520, 100); [Console]::Beep(440, 140) }   # cue: mic closed, transcribing
 

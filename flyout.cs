@@ -79,10 +79,69 @@ public class VoiceFlyout : Form
     public void ShowAuto() { AutoShown = true; PlaceNearTray(); Show(); }
     public void ShowManual() { AutoShown = false; PlaceNearTray(); Show(); Activate(); }
 
+    // ---- Words on screen, and what changed ----
+    // Each status gives committed text (final, white) and a tentative preview of what you're
+    // saying now (blue-grey). Whisper revises both as it hears more, so each new set of words is
+    // aligned with the last one (longest common subsequence on lower-case words without
+    // punctuation). Words that replaced or were slipped in between existing ones are corrections:
+    // they flash in the accent colour and fade back. Words added at the end are just new.
+    class Word { public string W; public string N; public bool Tentative; public DateTime Changed = DateTime.MinValue; }
+    List<Word> words = new List<Word>();
+    string wordsKey = "";
+    const double FadeSeconds = 1.6;
+
+    static string Norm(string w)
+    {
+        System.Text.StringBuilder b = new System.Text.StringBuilder();
+        foreach (char c in w.ToLowerInvariant()) if (char.IsLetterOrDigit(c)) b.Append(c);
+        return b.ToString();
+    }
+    static void AddWords(List<Word> into, string s, bool tentative)
+    {
+        foreach (string p in (s ?? "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            into.Add(new Word { W = p, N = Norm(p), Tentative = tentative });
+    }
+    void UpdateWords(string committed, string tentative)
+    {
+        string key = committed + "\u0001" + tentative;
+        if (key == wordsKey) return;
+        wordsKey = key;
+        List<Word> nw = new List<Word>();
+        AddWords(nw, committed, false); AddWords(nw, tentative, true);
+        List<Word> ow = words;
+        // Align only the last 200 words: older text can't change any more in practice.
+        int oFrom = Math.Max(0, ow.Count - 200), nFrom = Math.Max(0, nw.Count - 200);
+        for (int i = 0; i < Math.Min(oFrom, nFrom); i++) nw[i].Changed = ow[i].Changed;
+        int n = ow.Count - oFrom, m = nw.Count - nFrom;
+        int[,] L = new int[n + 1, m + 1];
+        for (int i = n - 1; i >= 0; i--)
+            for (int j = m - 1; j >= 0; j--)
+                L[i, j] = ow[oFrom + i].N == nw[nFrom + j].N ? L[i + 1, j + 1] + 1 : Math.Max(L[i + 1, j], L[i, j + 1]);
+        int[] match = new int[m];
+        for (int j = 0; j < m; j++) match[j] = -1;
+        { int i = 0, j = 0; while (i < n && j < m) { if (ow[oFrom + i].N == nw[nFrom + j].N) { match[j] = i; i++; j++; } else if (L[i + 1, j] >= L[i, j + 1]) i++; else j++; } }
+        DateTime now = DateTime.Now;
+        int prevOld = -1, jj = 0;
+        while (jj < m)
+        {
+            if (match[jj] >= 0) { nw[nFrom + jj].Changed = ow[oFrom + match[jj]].Changed; prevOld = match[jj]; jj++; continue; }
+            int gapEnd = jj; while (gapEnd < m && match[gapEnd] < 0) gapEnd++;
+            int nextOld = gapEnd < m ? match[gapEnd] : n;
+            bool replaced = nextOld - prevOld - 1 > 0;      // old words were dropped here
+            bool inside = gapEnd < m;                        // slipped in before a kept word
+            for (int k = jj; k < gapEnd; k++) if (replaced || inside) nw[nFrom + k].Changed = now;
+            jj = gapEnd;
+        }
+        words = nw;
+    }
+
     public void SetState(string k, double lvl, double lft, double mx, string txt, string lst, string phr)
     {
         kind = k ?? "idle"; left = lft; max = mx;
         text = txt ?? ""; last = lst ?? ""; phrase = (phr ?? "").ToLowerInvariant();
+        bool shows = kind == "listening" || kind == "holding" || kind == "transcribing" || kind == "sent" || kind == "discarded";
+        if (shows) UpdateWords(text, kind == "sent" || kind == "discarded" ? "" : last);
+        else if (words.Count > 0) { words = new List<Word>(); wordsKey = ""; }
         bool live = kind == "listening" || kind == "holding";
         levels.Add(live ? (float)Math.Min(1, Math.Max(0, lvl)) : 0f);
         if (levels.Count > 40) levels.RemoveAt(0);
@@ -199,40 +258,28 @@ public class VoiceFlyout : Form
         RectangleF box = new RectangleF(pad, F(138), w, F(142));
         using (SolidBrush bb = new SolidBrush(Hex("#1C1C1C"))) g.FillPath(bb, Rounded(box, F(6)));
         using (Pen bp = new Pen(Hex("#383838"))) g.DrawPath(bp, Rounded(box, F(6)));
-        string label, earlier = text, current = last;
+        string label;
         switch (kind)
         {
             case "transcribing": label = "FINISHING"; break;
-            case "sent": label = "SENT TO CLAUDE"; earlier = ""; current = text; break;
-            case "discarded": label = "DISCARDED"; earlier = ""; current = text; break;
+            case "sent": label = "SENT TO CLAUDE"; break;
+            case "discarded": label = "DISCARDED"; break;
             case "listening": case "holding": label = "LIVE TRANSCRIPT"; break;
-            default: label = "TRANSCRIPT"; earlier = ""; current = ""; break;
+            default: label = "TRANSCRIPT"; break;
         }
-        bool empty = string.IsNullOrEmpty(earlier) && string.IsNullOrEmpty(current);
-        if (empty && (kind == "listening" || kind == "holding")) current = "Your words appear here at each pause\u2026";
-        else if (empty && kind != "sent" && kind != "discarded") { earlier = "Your words appear here while you talk."; }
         using (Font lf = new Font("Segoe UI Semibold", 7.5f))
         using (SolidBrush lb = new SolidBrush(Hex("#9A9A9A")))
+        {
             g.DrawString(label, lf, lb, box.X + F(12), box.Y + F(8));
+            if (kind == "listening" || kind == "holding")
+                using (StringFormat right = new StringFormat { Alignment = StringAlignment.Far })
+                using (SolidBrush kb = new SolidBrush(Hex("#7FA6BD")))
+                    g.DrawString("blue-grey = still settling", lf, kb, new RectangleF(box.X, box.Y + F(8), box.Width - F(12), F(16)), right);
+        }
         RectangleF textArea = new RectangleF(box.X + F(12), box.Y + F(28), box.Width - F(24), box.Height - F(38));
         Region oldClip = g.Clip;
         g.SetClip(textArea);
-        bool strike = kind == "discarded";
-        using (Font cf = new Font("Segoe UI Semibold", 12.5f, strike ? FontStyle.Strikeout : FontStyle.Regular))
-        using (Font ef = new Font("Segoe UI", 10.5f))
-        using (SolidBrush cb = new SolidBrush(strike || empty ? grey : white))
-        using (SolidBrush eb = new SolidBrush(grey))
-        using (StringFormat bottom = new StringFormat { LineAlignment = StringAlignment.Far })
-        {
-            float curH = string.IsNullOrEmpty(current) ? 0 : g.MeasureString(current, cf, (int)textArea.Width).Height;
-            float curTop = textArea.Bottom - curH;
-            if (curH > 0) g.DrawString(current, cf, cb, new RectangleF(textArea.X, Math.Max(textArea.Y - 2000, curTop), textArea.Width, curH), bottom);
-            if (!string.IsNullOrEmpty(earlier))
-            {
-                float eBottom = curH > 0 ? curTop - F(2) : textArea.Bottom;
-                g.DrawString(earlier, ef, eb, new RectangleF(textArea.X, eBottom - 2000, textArea.Width, 2000), bottom);
-            }
-        }
+        DrawWords(g, textArea, accent);
         g.Clip = oldClip;
 
         // Phrase chips: the one heard (or holding) lights up.
@@ -258,6 +305,72 @@ public class VoiceFlyout : Form
                 using (StringFormat center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     g.DrawString(t, chipFont, tb2, r, center);
                 x += r.Width + F(6);
+            }
+        }
+    }
+
+    static Color Mix(Color a, Color b, double t)
+    {
+        t = Math.Max(0, Math.Min(1, t));
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
+
+    // Word-wrapped, bottom-aligned: the newest line sits at the bottom, older lines scroll off the top.
+    void DrawWords(Graphics g, RectangleF area, Color accent)
+    {
+        bool strike = kind == "discarded";
+        using (Font f = new Font("Segoe UI", 12f, strike ? FontStyle.Strikeout : FontStyle.Regular))
+        using (StringFormat tf = (StringFormat)StringFormat.GenericTypographic.Clone())
+        {
+            tf.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+            if (words.Count == 0)
+            {
+                string hint = kind == "listening" || kind == "holding" ? "Start talking: your words appear as you speak…"
+                            : kind == "sent" || kind == "discarded" ? "" : "Your words appear here while you talk.";
+                using (SolidBrush hb = new SolidBrush(Hex("#8F8F8F")))
+                using (StringFormat bottom = new StringFormat { LineAlignment = StringAlignment.Far })
+                    g.DrawString(hint, f, hb, area, bottom);
+                return;
+            }
+            float space = g.MeasureString(" ", f, 1000, tf).Width;
+            float lh = f.GetHeight(g) * 1.08f;
+            // Lay out lines of word indices.
+            List<List<int>> lines = new List<List<int>>();
+            List<float> widths = new List<float>();
+            List<int> cur = new List<int>(); float x = 0;
+            float[] ww = new float[words.Count];
+            for (int i = 0; i < words.Count; i++)
+            {
+                ww[i] = g.MeasureString(words[i].W, f, 1000, tf).Width;
+                if (cur.Count > 0 && x + ww[i] > area.Width) { lines.Add(cur); cur = new List<int>(); x = 0; }
+                cur.Add(i); x += ww[i] + space;
+            }
+            if (cur.Count > 0) lines.Add(cur);
+            int visible = Math.Max(1, (int)(area.Height / lh));
+            int first = Math.Max(0, lines.Count - visible);
+            float y = area.Bottom - (lines.Count - first) * lh;
+            DateTime now = DateTime.Now;
+            Color done = Hex("#F3F3F3"), settling = Hex("#8FB4C9"), struck = Hex("#8F8F8F");
+            for (int li = first; li < lines.Count; li++)
+            {
+                x = area.X;
+                foreach (int i in lines[li])
+                {
+                    Word wd = words[i];
+                    Color baseC = strike ? struck : wd.Tentative ? settling : done;
+                    double age = (now - wd.Changed).TotalSeconds;
+                    double hot = age < FadeSeconds ? 1 - age / FadeSeconds : 0;
+                    if (hot > 0 && !strike)
+                    {
+                        using (SolidBrush hl = new SolidBrush(Color.FromArgb((int)(70 * hot), accent)))
+                        using (GraphicsPath p = Rounded(new RectangleF(x - F(2), y + F(1), ww[i] + F(4), lh - F(2)), F(3)))
+                            g.FillPath(hl, p);
+                    }
+                    using (SolidBrush b = new SolidBrush(hot > 0 && !strike ? Mix(baseC, accent, hot) : baseC))
+                        g.DrawString(wd.W, f, b, x, y + (lh - f.GetHeight(g)) / 2, tf);
+                    x += ww[i] + space;
+                }
+                y += lh;
             }
         }
     }
