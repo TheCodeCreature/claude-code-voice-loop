@@ -9,20 +9,57 @@
   It only reads that file, so if the tray app crashes or is closed, recording is unaffected.
   A writer that died mid-round (Esc, crash, timeout) is treated as ready.
 
-  Click or right-click for the menu: mic off/on, speak replies on/off, open the log, test mic
-  levels, exit. One copy runs at a time.
+  Click the icon for the teleprompter flyout (flyout.cs): state, mic level, silence countdown and
+  the transcript as it's recognised. It also pops up by itself while you talk, without taking
+  focus, and hides once the round ends. Right-click for the menu: mic off/on, speak replies
+  on/off, teleprompter pop-up on/off, open the log, test mic levels, exit. One copy runs at a time.
 
-  Start it with tray.cmd (no console window). -RenderIcons -OutDir <folder> saves the state
-  icons as PNGs instead, to check the drawing.
+  Start it with tray.cmd (no console window). -RenderIcons / -RenderFlyout -OutDir <folder> save
+  the state icons or the flyout's states as PNGs instead, to check the drawing.
 #>
-param([switch]$RenderIcons, [string]$OutDir, [int]$Size = 32)
+param([switch]$RenderIcons, [switch]$RenderFlyout, [string]$OutDir, [int]$Size = 32)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $root = $PSScriptRoot
 . (Join-Path $root 'status.ps1')
 $micOffFlag = Join-Path $VoiceStateDir 'mic-off'
 $speakOffFlag = Join-Path $VoiceStateDir 'speak-off'
+$prompterOffFlag = Join-Path $VoiceStateDir 'prompter-off'
 $logFile = Join-Path $env:TEMP 'claude-voice.log'
+
+# The flyout is C# (flyout.cs), compiled once into vendor\ and reused. The file name carries a
+# hash of the source, so an edited flyout.cs compiles afresh.
+$src = Join-Path $root 'flyout.cs'
+$hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.Substring(0, 10)
+$flyDll = Join-Path $root "vendor\VoiceFlyout-$hash.dll"
+if (-not ('VoiceFlyout' -as [type])) {
+    if (-not (Test-Path -LiteralPath $flyDll)) {
+        New-Item -ItemType Directory -Force (Split-Path $flyDll) | Out-Null
+        Add-Type -TypeDefinition ([IO.File]::ReadAllText($src)) -ReferencedAssemblies System.Windows.Forms, System.Drawing -OutputAssembly $flyDll
+    }
+    Add-Type -Path $flyDll
+}
+
+if ($RenderFlyout) {
+    if (-not $OutDir) { $OutDir = Join-Path $env:TEMP 'voice-tray-flyout' }
+    New-Item -ItemType Directory -Force $OutDir | Out-Null
+    $f = New-Object VoiceFlyout 1.0
+    $wave = 0.1, 0.3, 0.6, 0.9, 0.5, 0.7, 1.0, 0.4, 0.2, 0.6, 0.9, 0.8, 0.3, 0.5, 0.8, 1.0, 0.7, 0.4, 0.2, 0.5, 0.8, 0.6, 0.3, 0.1, 0.3, 0.6, 0.4, 0.7, 0.9, 0.5, 0.3, 0.1, 0.4, 0.8, 0.6, 0.9, 0.7, 0.3, 0.5, 0.8
+    $samples = @(
+        @('listening', 1.6, 2, 'Okay, for the release notes, pull the three tickets we closed today', 'and group them by repo, then', ''),
+        @('holding', 21.4, 30, 'Okay, for the release notes, pull the three tickets we closed today and group them by repo.', 'Hold on.', ''),
+        @('transcribing', -1, 0, 'Okay, for the release notes, pull the three tickets we closed today and group them by repo.', 'Then draft the summary. Send it.', ''),
+        @('sent', -1, 0, 'Okay, for the release notes, pull the three tickets we closed today and group them by repo. Then draft the summary.', '', 'send it'),
+        @('discarded', -1, 0, 'Push the branch and open the PR. Actually, never mind.', '', 'never mind'),
+        @('idle', -1, 0, '', '', '')
+    )
+    foreach ($smp in $samples) {
+        $live = $smp[0] -in 'listening', 'holding'
+        foreach ($l in $wave) { $f.SetState($smp[0], $(if ($smp[0] -eq 'holding') { $l * 0.15 } elseif ($live) { $l } else { 0 }), $smp[1], $smp[2], $smp[3], $smp[4], $smp[5]) }
+        $f.SavePng((Join-Path $OutDir "$($smp[0]).png"))
+    }
+    "Saved $($samples.Count) flyout states to $OutDir"; return
+}
 
 # ---------- Icons: drawn on a 32x32 grid, scaled to $px ----------
 function Get-Capsule([float]$x, [float]$y, [float]$w, [float]$h) {
@@ -98,24 +135,33 @@ $created = $false
 $single = New-Object Threading.Mutex($true, 'Local\ClaudeVoiceTray', [ref]$created)
 if (-not $created) { return }
 
+$scale = [VoiceFlyout]::MakeDpiAware()   # before any window: sharp text on scaled displays
 $icons = @{}
 foreach ($k in $kinds) { $icons[$k] = [Drawing.Icon]::FromHandle((New-StateBitmap $k 32).GetHicon()) }
 
 # ---------- Reading the live state ----------
+$script:lastStatusText = ''; $script:lastStatus = $null
 function Get-TrayView {
-    $state = 'idle'; $left = -1
+    $state = 'idle'; $left = -1; $s = $null
     try {
         if (Test-Path -LiteralPath $VoiceStatusFile) {
-            $s = [IO.File]::ReadAllText($VoiceStatusFile) | ConvertFrom-Json
+            $raw = [IO.File]::ReadAllText($VoiceStatusFile)
+            if ($raw -ne $script:lastStatusText) { $script:lastStatus = $raw | ConvertFrom-Json; $script:lastStatusText = $raw }
+            $s = $script:lastStatus
             $state = $s.state; $left = [double]$s.left
             if ($state -ne 'idle') {
-                $alive = [bool](Get-Process -Id $s.pid -ErrorAction SilentlyContinue)
                 $age = ((Get-Date) - [datetime]$s.updated).TotalSeconds
-                # listening/holding refresh every ~120 ms; anything older means the writer stopped.
-                if (-not $alive -or ($state -in 'listening', 'holding' -and $age -gt 3)) { $state = 'idle' }
+                if ($state -in 'sent', 'discarded') {
+                    # Written by the hook as it exits: show the outcome for a few seconds.
+                    if ($age -gt 4) { $state = 'idle' }
+                } else {
+                    $alive = [bool](Get-Process -Id $s.pid -ErrorAction SilentlyContinue)
+                    # listening/holding refresh every ~120 ms; anything older means the writer stopped.
+                    if (-not $alive -or ($state -in 'listening', 'holding' -and $age -gt 3)) { $state = 'idle' }
+                }
             }
         }
-    } catch { }   # half-written file: keep going with idle this tick
+    } catch { $s = $null }   # half-written file: keep going with idle this tick
     $micOff = Test-Path -LiteralPath $micOffFlag
     $muted = Test-Path -LiteralPath $speakOffFlag
     if ($state -eq 'idle' -and $micOff) { $state = 'off' }
@@ -128,10 +174,17 @@ function Get-TrayView {
         'listening'    { "Voice loop: listening, closes in $secs s" }
         'holding'      { "Voice loop: holding, closes in $secs s" }
         'transcribing' { 'Voice loop: transcribing your reply' }
+        'sent'         { 'Voice loop: sent to Claude' }
+        'discarded'    { 'Voice loop: nothing sent' }
         default        { 'Voice loop' }
     }
     if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }   # NotifyIcon.Text limit
-    [pscustomobject]@{ Kind = $(if ($icons.ContainsKey($state)) { $state } else { 'idle' }); Tip = $tip; MicOff = $micOff; Muted = $muted }
+    $live = $s -and $state -eq $s.state
+    [pscustomobject]@{
+        State = $state; Kind = $(if ($icons.ContainsKey($state)) { $state } else { 'idle' }); Tip = $tip; MicOff = $micOff; Muted = $muted
+        Level = $(if ($live) { [double]$s.level } else { 0 }); Left = $left; Max = $(if ($live -and $s.max) { [double]$s.max } else { 0 })
+        Text = $(if ($live) { [string]$s.text } else { '' }); Last = $(if ($live) { [string]$s.last } else { '' }); Phrase = $(if ($live) { [string]$s.phrase } else { '' })
+    }
 }
 
 function Start-Hidden([string]$script, [switch]$Visible) {
@@ -147,6 +200,7 @@ $notify.Icon = $icons['idle']; $notify.Text = 'Voice loop'; $notify.Visible = $t
 $menu = New-Object Windows.Forms.ContextMenuStrip
 $miMic = $menu.Items.Add('Turn mic off')
 $miSpeak = New-Object Windows.Forms.ToolStripMenuItem 'Speak replies'; [void]$menu.Items.Add($miSpeak)
+$miPrompter = New-Object Windows.Forms.ToolStripMenuItem 'Show teleprompter while I talk'; [void]$menu.Items.Add($miPrompter)
 [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
 $miLog = $menu.Items.Add('Open voice log')
 $miLevels = $menu.Items.Add('Test mic levels')
@@ -158,6 +212,11 @@ $menu.add_Opening({
     $v = Get-TrayView
     $miMic.Text = if ($v.MicOff) { 'Turn mic on' } else { 'Turn mic off   (Ctrl+Alt+M)' }
     $miSpeak.Checked = -not $v.Muted
+    $miPrompter.Checked = -not (Test-Path -LiteralPath $prompterOffFlag)
+})
+$miPrompter.add_Click({
+    if (Test-Path -LiteralPath $prompterOffFlag) { Remove-Item -LiteralPath $prompterOffFlag -ErrorAction SilentlyContinue }
+    else { New-Item -ItemType Directory -Force $VoiceStateDir | Out-Null; Set-Content -LiteralPath $prompterOffFlag -Value (Get-Date -Format o) }
 })
 $miMic.add_Click({ if (Test-Path -LiteralPath $micOffFlag) { Start-Hidden 'mic-on.ps1' } else { Start-Hidden 'mic-off.ps1' } })
 $miSpeak.add_Click({
@@ -166,13 +225,22 @@ $miSpeak.add_Click({
 })
 $miLog.add_Click({ if (Test-Path -LiteralPath $logFile) { Start-Process notepad.exe -ArgumentList "`"$logFile`"" } })
 $miLevels.add_Click({ Start-Hidden 'mic-levels.ps1' -Visible })
-$miExit.add_Click({ $timer.Stop(); $notify.Visible = $false; [Windows.Forms.Application]::Exit() })
+$miExit.add_Click({ $timer.Stop(); $flyout.Close(); $notify.Visible = $false; [Windows.Forms.Application]::Exit() })
 
-# Left click opens the same menu (the teleprompter flyout comes in phase 2).
-$showMenu = [Windows.Forms.NotifyIcon].GetMethod('ShowContextMenu', [Reflection.BindingFlags]'Instance,NonPublic')
-$notify.add_MouseUp({ param($s, $e) if ($e.Button -eq 'Left') { $showMenu.Invoke($notify, $null) } })
+# Left click toggles the teleprompter flyout. Clicking the icon moves focus off the flyout, which
+# hides it a moment before this runs: a flyout hidden in the last half second stays hidden.
+$flyout = New-Object VoiceFlyout $scale
+$notify.add_MouseUp({ param($s, $e)
+    if ($e.Button -ne 'Left') { return }
+    if ($flyout.Visible -and -not $flyout.AutoShown) { $flyout.Hide() }
+    elseif (((Get-Date) - $flyout.HiddenAt).TotalMilliseconds -gt 500) { $flyout.ShowManual() }
+    else { $flyout.AutoShown = $false }
+})
 
-$script:lastKind = ''; $script:lastTip = ''
+# Each tick: icon and tooltip, flyout contents, and the flyout's own pop-up. It opens by itself
+# (without focus) when the mic opens and hides itself a few seconds after the round ends, unless
+# it was opened by a click or the pop-up is switched off.
+$script:lastKind = ''; $script:lastTip = ''; $script:lastState = 'idle'
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 150
 $timer.add_Tick({
@@ -180,6 +248,12 @@ $timer.add_Tick({
         $v = Get-TrayView
         if ($v.Kind -ne $script:lastKind) { $notify.Icon = $icons[$v.Kind]; $script:lastKind = $v.Kind }
         if ($v.Tip -ne $script:lastTip) { $notify.Text = $v.Tip; $script:lastTip = $v.Tip }
+        $flyout.SetState($v.State, $v.Level, $v.Left, $v.Max, $v.Text, $v.Last, $v.Phrase)
+        $active = $v.State -in 'listening', 'holding', 'transcribing', 'sent', 'discarded'
+        if ($active -and -not $flyout.Visible -and $script:lastState -notin 'listening', 'holding', 'transcribing', 'sent', 'discarded' -and
+            -not (Test-Path -LiteralPath $prompterOffFlag)) { $flyout.ShowAuto() }
+        if (-not $active -and $flyout.Visible -and $flyout.AutoShown) { $flyout.Hide() }
+        $script:lastState = $v.State
     } catch { }
 })
 $timer.Start()

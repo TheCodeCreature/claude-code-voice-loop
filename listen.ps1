@@ -113,6 +113,9 @@ $pre = New-Object System.Collections.Generic.Queue[byte[]]   # audio kept from j
 $frames = 0; $noise = 0.0; $calFrames = 10; $peak = 0.0
 $started = $false; $loudRun = 0; $quietMs = 0; $speechMs = 0
 $ended = 'timeout'; $kw = $null; $kwBase = $null; $checkedThisPause = $false; $hold = $false
+# Live transcript for the teleprompter: each pause check transcribes the audio since the previous
+# one ($segStart..$kwEnd, in bytes of $audio), so pieces join without gaps or overlaps.
+$segStart = 0; $kwEnd = 0; $liveText = ''; $liveLast = ''; $textJson = '""'; $lastJson = '""'
 
 try {
     while ($true) {
@@ -138,7 +141,7 @@ try {
                 $started = $true
                 foreach ($f in $pre) { $audio.Write($f, 0, $f.Length) }
             } elseif ($elapsedMs -gt $WaitSeconds * 1000) { $ended = 'no speech'; break }
-            if ($frames % 4 -eq 0) { Set-VoiceStatus 'listening' ($rms / 1500) ($WaitSeconds - $elapsedMs / 1000) }
+            if ($frames % 4 -eq 0) { Set-VoiceStatus 'listening' ($rms / 1500) ($WaitSeconds - $elapsedMs / 1000) $WaitSeconds }
             continue
         }
 
@@ -147,9 +150,15 @@ try {
 
         # Keyword: a finished background check whose text ends with a keyword stops recording now.
         if ($kw -and $kw.HasExited) {
-            $txt = ''; if (Test-Path "$kwBase.txt") { $txt = ((Get-Content "$kwBase.txt" -Raw) -replace '\s+', ' ').Trim() }
+            $txt = ''; if (Test-Path "$kwBase.txt") { $txt = ((Get-Content "$kwBase.txt" -Raw) -replace '\[[^\]]*\]', '' -replace '\([^)]*\)', '' -replace '\s+', ' ').Trim() }
             Remove-Item "$kwBase.wav", "$kwBase.txt" -ErrorAction SilentlyContinue
             $kw.Dispose(); $kw = $null
+            $segStart = $kwEnd
+            if ($txt -match '\w') {
+                if ($liveLast) { $liveText = ($liveText + ' ' + $liveLast).Trim() }
+                $liveLast = $txt
+                $textJson = ConvertTo-VoiceJson $liveText; $lastJson = ConvertTo-VoiceJson $liveLast
+            }
             if ($txt -match $keyword) { $ended = "keyword '$($Matches[1])'"; break }
             if (-not $hold -and $txt -match $holdWords) {
                 $hold = $true
@@ -157,11 +166,12 @@ try {
                 if ($Beep) { [Console]::Beep(1175, 90) }   # cue: holding
             }
         }
-        # At each 0.6 s pause, transcribe the last ~5 s in the background.
+        # At each 0.6 s pause, transcribe the audio since the last check in the background:
+        # its text feeds the teleprompter, and its ending is checked for phrases.
         if (-not $kw -and -not $checkedThisPause -and $quietMs -ge 600) {
             $checkedThisPause = $true
-            $all = $audio.ToArray(); $take = [Math]::Min($all.Length, $rate * 2 * 5)
-            $tail = New-Object byte[] $take; [Array]::Copy($all, $all.Length - $take, $tail, 0, $take)
+            $all = $audio.ToArray(); $kwEnd = $all.Length; $take = $kwEnd - $segStart
+            $tail = New-Object byte[] $take; [Array]::Copy($all, $segStart, $tail, 0, $take)
             $kwBase = Join-Path $env:TEMP ("listen-kw-{0}" -f [guid]::NewGuid().ToString('N'))
             Write-Wav $tail "$kwBase.wav" $rate
             $kw = Start-Process -FilePath $whisper -PassThru -WindowStyle Hidden `
@@ -170,7 +180,7 @@ try {
 
         $limit = if ($hold) { $HoldSeconds } elseif ($speechMs -ge $DictationAfter * 1000) { $LongPauseSeconds } else { $PauseSeconds }
         if ($frames % 4 -eq 0) {   # about every 120 ms: level and seconds until silence closes the mic
-            Set-VoiceStatus $(if ($hold) { 'holding' } else { 'listening' }) ($rms / 1500) ([Math]::Max(0, $limit - $quietMs / 1000))
+            Set-VoiceStatus $(if ($hold) { 'holding' } else { 'listening' }) ($rms / 1500) ([Math]::Max(0, $limit - $quietMs / 1000)) $limit $textJson $lastJson
         }
         # A check still running may hold a keyword: give it up to 4 s before ending on the pause.
         if ($quietMs -ge $limit * 1000 -and -not ($kw -and $quietMs -lt ($limit * 1000 + 4000))) {
@@ -189,7 +199,7 @@ if ($Beep -and $started) { [Console]::Beep(520, 100); [Console]::Beep(440, 140) 
 Write-ListenLog ("mic='{0}' jobKill={1} background={2:N0} threshold={3:N0} peak={4:N0} speech={5} ms ended={6}" -f `
     $Mic, $attached, $noise, [Math]::Min([Math]::Max($noise * 4.0, 120), 250), $peak, $speechMs, $ended)
 if (-not $started -or $audio.Length -lt $rate) { Set-VoiceStatus 'idle'; exit 0 }   # under ~0.5 s of audio: ignore
-Set-VoiceStatus 'transcribing'
+Set-VoiceStatus 'transcribing' 0 -1 0 $textJson $lastJson
 
 $wav = Join-Path $env:TEMP ("listen-{0}.wav" -f [guid]::NewGuid().ToString('N'))
 Write-Wav $audio.ToArray() $wav $rate

@@ -91,6 +91,10 @@ try {
 
 if (-not $heard -or -not $heard.Trim()) { exit 0 }
 $heard = $heard.Trim()
+$original = $heard
+# How the round ended, for the teleprompter: shown for a few seconds, then back to ready.
+function Exit-Discarded([string]$phrase) { Set-VoiceStatus 'discarded' 0 -1 0 (ConvertTo-VoiceJson $original) '""' $phrase; exit 0 }
+$phrase = ''
 
 # Keywords at the end; the lists are in phrases.ps1.
 #   "stop listening" / "mic off": send what came before, keep the mic off until mic-on.
@@ -100,30 +104,31 @@ $heard = $heard.Trim()
 #   spoken but the mic doesn't reopen.
 $note = ''
 if ($heard -match ('(?i)^(.*?)[\s,.;:!?-]*\b(' + $VoicePhrases.MicOff + ')\b\W*$')) {
-    $heard = $Matches[1].Trim()
+    $heard = $Matches[1].Trim(); $phrase = $Matches[2]
     New-Item -ItemType Directory -Force $flagDir | Out-Null
     Set-Content -LiteralPath (Join-Path $flagDir 'mic-off') -Value (Get-Date -Format o) -Encoding UTF8
     Write-VoiceLog 'voice keyword: mic off (flag set)'
-    $note = ' He then turned the mic off by voice: replies are still spoken, but nothing listens until he runs mic-on.'
+    $note = ' They then turned the mic off by voice: replies are still spoken, but nothing listens until they run mic-on.'
 } elseif ($heard -match ('(?i)^(.*?)[\s,.;:!?-]*\b(' + $VoicePhrases.Send + ')\b\W*$')) {
-    $heard = $Matches[1].Trim()
+    $heard = $Matches[1].Trim(); $phrase = $Matches[2]
 }
-if (-not $heard) { exit 0 }
+if (-not $heard) { Exit-Discarded $phrase }
 
-if ($heard -match ('(?i)\b(' + $VoicePhrases.Discard + ')\W*$')) { Write-VoiceLog 'voice keyword: never mind (nothing sent)'; exit 0 }
+if ($heard -match ('(?i)\b(' + $VoicePhrases.Discard + ')\W*$')) { Write-VoiceLog 'voice keyword: never mind (nothing sent)'; Exit-Discarded 'never mind' }
 
 if ($heard -match ('(?i)^(.*?)[\s,.;:!?-]*\b(' + $VoicePhrases.Close + ')\b\W*$')) {
-    $heard = $Matches[1].Trim()
-    Write-VoiceLog "voice keyword: closing '$($Matches[2])'"
-    if (-not $heard) { exit 0 }   # just the closing phrase: nothing to send
+    $heard = $Matches[1].Trim(); $phrase = $Matches[2]
+    Write-VoiceLog "voice keyword: closing '$phrase'"
+    if (-not $heard) { Exit-Discarded $phrase }   # just the closing phrase: nothing to send
     New-Item -ItemType Directory -Force $flagDir | Out-Null
     Set-Content -LiteralPath $closeFlag -Value ([string]$payload.session_id) -Encoding UTF8
-    $note += ' He ended with a closing phrase, so this is his last word for now: answer it, ask nothing, and the mic will not open after your reply.'
+    $note += ' They ended with a closing phrase, so this is their last word for now: answer it, ask nothing, and the mic will not open after your reply.'
 }
 
 # Whole-reply ways to end this round without sending anything.
-if ($heard -match '^(?i)\W*(i''?ll type|nothing( else)?|no thanks?)\W*$') { exit 0 }
+if ($heard -match '^(?i)\W*(i''?ll type|nothing( else)?|no thanks?)\W*$') { Exit-Discarded '' }
 
+Set-VoiceStatus 'sent' 0 -1 0 (ConvertTo-VoiceJson $heard) '""' $phrase
 $reason = "The user replied by voice (transcribed locally by Whisper, so words may be misheard): `"$heard`".$note " +
           "Treat this as their reply to your last message and continue. Follow the spoken-summary rule for approvals given by voice."
 @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress
