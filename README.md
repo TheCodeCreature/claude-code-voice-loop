@@ -56,7 +56,11 @@ Phrases count when they come at the **end** of what you say. The lists live in [
 
 ### Teleprompter
 
-Click the icon for the teleprompter: a small panel above the tray showing the round live, with the mic level, a bar counting down to when silence closes the mic, and your words as Whisper recognises them at each pause (the newest piece brightest). The phrase chips light up when one is heard ("send it", "hold on", "never mind", "all done"), and the panel then shows what was sent, or the discarded text struck through.
+Click the icon for the teleprompter: a small panel above the tray showing the round live, with the mic level, a bar counting down to when silence closes the mic, and your words almost as you say them, about a second behind.
+
+While you talk, the listener re-transcribes what you've said since your last pause about once a second, using a quick setting. Those words show in blue-grey because they're still settling: Whisper revises them as it hears more. At each pause, a full-accuracy pass makes them final (white). Each time, the panel compares the new words with what was on screen, and any word Whisper corrected flashes and fades back, so you can watch "the three tickets weekly" turn into "the three tickets we closed today".
+
+The phrase chips light up when one is heard ("send it", "hold on", "never mind", "all done"), and the panel then shows what was sent, or the discarded text struck through.
 
 It also pops up by itself when the mic opens, without taking focus from what you're typing in, and hides a few seconds after the round ends. Opened by a click, it stays until you press Esc, click it or click elsewhere. The panel is C# ([`flyout.cs`](flyout.cs)) compiled once into `vendor\` on first run.
 
