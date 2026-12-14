@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/claude-code-voice-loop/voice-loop.ps1\"",
+            "timeout": 420,
+            "statusMessage": "Speaking, then listening..."
+          }
+        ]
+      }
+    ]
+  }
+}

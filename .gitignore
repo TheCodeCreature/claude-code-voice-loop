@@ -1,0 +1,3 @@
+# Binaries, models and voices: downloaded per machine (see README), never committed.
+vendor/
+*.wav

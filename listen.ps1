@@ -1,0 +1,197 @@
+<#
+.SYNOPSIS
+  Open the mic, wait for speech, record until a pause or a keyword, transcribe locally with whisper.cpp.
+.DESCRIPTION
+  Prints the transcript on stdout (nothing if no speech was heard). Keywords stay in the
+  transcript; the caller decides what they mean.
+
+  - ffmpeg streams 16 kHz mono PCM from a DirectShow mic. It is placed in a Windows job
+    object that kills it when this script's process ends, however it ends (Esc, crash, kill).
+  - Speech detection: background = quietest frame of the first 300 ms; trigger = 4x that,
+    clamped 120-250.
+  - Ending: say an ending phrase at the end and it stops at once: "send it", "stop listening" /
+    "mic off", "never mind", or a closing phrase ("all done", "I'm done", "that's all"...).
+    Otherwise it stops after -PauseSeconds of quiet (-LongPauseSeconds once you've talked
+    -DictationAfter seconds), or at -MaxSeconds.
+  - Hold: "hold on" / "wait a second" / "one moment" / "give me a minute" at a pause beeps once
+    (high) and stretches the quiet limit to -HoldSeconds until an ending phrase or -MaxSeconds.
+  - Keyword check: at each pause of 0.6 s, the last ~5 s are transcribed in the background
+    while recording continues. If the quiet limit is reached while a check is still running,
+    recording waits up to 4 s more for its result, so a keyword said just before a pause counts.
+  - If %LOCALAPPDATA%\claude-voice\mic-off exists, it never opens the mic (see mic-off / mic-on).
+#>
+param(
+    [double]$WaitSeconds = 6,
+    [double]$PauseSeconds = 2.0,
+    [double]$LongPauseSeconds = 5.0,
+    [double]$DictationAfter = 5,
+    [double]$MaxSeconds = 300,
+    [double]$HoldSeconds = 30,
+    [string]$Mic = $env:CLAUDE_MIC,
+    [switch]$Beep,
+    [string]$LogFile
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$whisper = Join-Path $root 'vendor\whisper\whisper-cli.exe'
+$model = Join-Path $root 'vendor\models\ggml-base.en.bin'
+if (-not $Mic) { $Mic = 'Microphone (Logitech BRIO)' }
+$micOffFlag = Join-Path $env:LOCALAPPDATA 'claude-voice\mic-off'
+# Phrases live in phrases.ps1, shared with voice-loop.ps1. Ending phrases stop recording at once.
+. (Join-Path $root 'phrases.ps1')
+$keyword = '(?i)\b(' + ($VoicePhrases.Send, $VoicePhrases.MicOff, $VoicePhrases.Discard, $VoicePhrases.Close -join '|') + ')\W*$'
+# Hold phrases stretch the quiet limit to -HoldSeconds.
+$holdWords = '(?i)\b(' + $VoicePhrases.Hold + ')\W*$'
+
+function Write-ListenLog([string]$msg) {
+    if ($LogFile) { try { Add-Content -LiteralPath $LogFile -Value ("{0:HH:mm:ss.fff} listen.ps1 {1}" -f (Get-Date), $msg) -Encoding UTF8 } catch {} }
+}
+if (Test-Path -LiteralPath $micOffFlag) { Write-ListenLog 'mic-off flag set: not listening'; exit 0 }
+
+# Kill-on-close job object, compiled once and cached next to this script.
+$dll = Join-Path $root 'vendor\KillOnClose.dll'
+if (-not ('KillOnClose' -as [type])) {
+    if (-not (Test-Path -LiteralPath $dll)) {
+        Add-Type -OutputAssembly $dll -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class KillOnClose {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr a, string n);
+  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr j, int c, IntPtr i, uint l);
+  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+  [StructLayout(LayoutKind.Sequential)] struct Basic { public long a, b; public uint LimitFlags; public UIntPtr d, e; public uint f; public UIntPtr g; public uint h, i; }
+  [StructLayout(LayoutKind.Sequential)] struct Io { public ulong a, b, c, d, e, f; }
+  [StructLayout(LayoutKind.Sequential)] struct Ext { public Basic B; public Io I; public UIntPtr p, j, pp, jp; }
+  static IntPtr job;
+  public static bool Attach(IntPtr process) {
+    if (job == IntPtr.Zero) {
+      job = CreateJobObject(IntPtr.Zero, null);
+      var info = new Ext(); info.B.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+      int len = Marshal.SizeOf(typeof(Ext)); IntPtr ptr = Marshal.AllocHGlobal(len);
+      Marshal.StructureToPtr(info, ptr, false);
+      bool ok = SetInformationJobObject(job, 9, ptr, (uint)len); Marshal.FreeHGlobal(ptr);
+      if (!ok) return false;
+    }
+    return AssignProcessToJobObject(job, process);
+  }
+}
+'@
+    }
+    Add-Type -Path $dll
+}
+
+function Write-Wav([byte[]]$data, [string]$path, [int]$rate) {
+    $fs = [System.IO.File]::Create($path); $w = New-Object System.IO.BinaryWriter($fs)
+    $w.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $w.Write([int](36 + $data.Length))
+    $w.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); $w.Write([int]16); $w.Write([int16]1); $w.Write([int16]1)
+    $w.Write([int]$rate); $w.Write([int]($rate * 2)); $w.Write([int16]2); $w.Write([int16]16)
+    $w.Write([Text.Encoding]::ASCII.GetBytes('data')); $w.Write([int]$data.Length); $w.Write($data)
+    $w.Dispose()
+}
+function Get-Rms([byte[]]$b) {
+    $sum = 0.0
+    for ($i = 0; $i -lt $b.Length; $i += 2) { $s = [BitConverter]::ToInt16($b, $i); $sum += $s * $s }
+    [Math]::Sqrt($sum / ($b.Length / 2))
+}
+
+$rate = 16000; $frameMs = 30; $frameBytes = [int]($rate * 2 * $frameMs / 1000)   # s16le mono
+if ($Beep) { [Console]::Beep(880, 120) }   # cue: the mic is about to open
+
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = 'ffmpeg'
+$psi.Arguments = "-hide_banner -loglevel quiet -f dshow -audio_buffer_size 50 -i audio=`"$Mic`" -ac 1 -ar $rate -f s16le -"
+$psi.UseShellExecute = $false
+$psi.RedirectStandardOutput = $true
+$psi.CreateNoWindow = $true
+$proc = [System.Diagnostics.Process]::Start($psi)
+$attached = [KillOnClose]::Attach($proc.Handle)
+$stream = $proc.StandardOutput.BaseStream
+
+$buf = New-Object byte[] $frameBytes
+$audio = New-Object System.IO.MemoryStream
+$pre = New-Object System.Collections.Generic.Queue[byte[]]   # audio kept from just before speech starts
+$frames = 0; $noise = 0.0; $calFrames = 10; $peak = 0.0
+$started = $false; $loudRun = 0; $quietMs = 0; $speechMs = 0
+$ended = 'timeout'; $kw = $null; $kwBase = $null; $checkedThisPause = $false; $hold = $false
+
+try {
+    while ($true) {
+        $got = 0
+        while ($got -lt $frameBytes) {
+            $n = $stream.Read($buf, $got, $frameBytes - $got)
+            if ($n -le 0) { $ended = 'stream closed (mic-off?)'; break }
+            $got += $n
+        }
+        if ($got -lt $frameBytes) { break }
+        $frames++
+        $elapsedMs = $frames * $frameMs
+        $rms = Get-Rms $buf
+
+        if ($frames -le $calFrames) { if ($frames -eq 1 -or $rms -lt $noise) { $noise = $rms }; continue }
+        $threshold = [Math]::Min([Math]::Max($noise * 4.0, 120), 250)
+        if ($rms -gt $peak) { $peak = $rms }
+
+        if (-not $started) {
+            $pre.Enqueue([byte[]]$buf.Clone()); if ($pre.Count -gt 20) { [void]$pre.Dequeue() }   # ~600 ms pre-roll
+            if ($rms -gt $threshold) { $loudRun++ } else { $loudRun = 0 }
+            if ($loudRun -ge 3) {
+                $started = $true
+                foreach ($f in $pre) { $audio.Write($f, 0, $f.Length) }
+            } elseif ($elapsedMs -gt $WaitSeconds * 1000) { $ended = 'no speech'; break }
+            continue
+        }
+
+        $audio.Write($buf, 0, $buf.Length); $speechMs += $frameMs
+        if ($rms -gt $threshold * 0.5) { $quietMs = 0; $checkedThisPause = $false } else { $quietMs += $frameMs }
+
+        # Keyword: a finished background check whose text ends with a keyword stops recording now.
+        if ($kw -and $kw.HasExited) {
+            $txt = ''; if (Test-Path "$kwBase.txt") { $txt = ((Get-Content "$kwBase.txt" -Raw) -replace '\s+', ' ').Trim() }
+            Remove-Item "$kwBase.wav", "$kwBase.txt" -ErrorAction SilentlyContinue
+            $kw.Dispose(); $kw = $null
+            if ($txt -match $keyword) { $ended = "keyword '$($Matches[1])'"; break }
+            if (-not $hold -and $txt -match $holdWords) {
+                $hold = $true
+                Write-ListenLog "hold '$($Matches[1])': quiet limit now $HoldSeconds s"
+                if ($Beep) { [Console]::Beep(1175, 90) }   # cue: holding
+            }
+        }
+        # At each 0.6 s pause, transcribe the last ~5 s in the background.
+        if (-not $kw -and -not $checkedThisPause -and $quietMs -ge 600) {
+            $checkedThisPause = $true
+            $all = $audio.ToArray(); $take = [Math]::Min($all.Length, $rate * 2 * 5)
+            $tail = New-Object byte[] $take; [Array]::Copy($all, $all.Length - $take, $tail, 0, $take)
+            $kwBase = Join-Path $env:TEMP ("listen-kw-{0}" -f [guid]::NewGuid().ToString('N'))
+            Write-Wav $tail "$kwBase.wav" $rate
+            $kw = Start-Process -FilePath $whisper -PassThru -WindowStyle Hidden `
+                -ArgumentList "-m `"$model`" -f `"$kwBase.wav`" -nt -np -t 4 -otxt -of `"$kwBase`""
+        }
+
+        $limit = if ($hold) { $HoldSeconds } elseif ($speechMs -ge $DictationAfter * 1000) { $LongPauseSeconds } else { $PauseSeconds }
+        # A check still running may hold a keyword: give it up to 4 s before ending on the pause.
+        if ($quietMs -ge $limit * 1000 -and -not ($kw -and $quietMs -lt ($limit * 1000 + 4000))) {
+            $ended = if ($hold) { 'pause (hold)' } else { 'pause' }; break
+        }
+        if ($speechMs -ge $MaxSeconds * 1000) { $ended = 'max length'; break }
+        if (Test-Path -LiteralPath $micOffFlag) { $ended = 'mic-off flag'; break }
+    }
+} finally {
+    if (-not $proc.HasExited) { $proc.Kill() }
+    $proc.Dispose()
+    if ($kw) { if (-not $kw.HasExited) { $kw.Kill() }; $kw.Dispose(); Remove-Item "$kwBase.wav", "$kwBase.txt" -ErrorAction SilentlyContinue }
+}
+if ($Beep -and $started) { [Console]::Beep(520, 100); [Console]::Beep(440, 140) }   # cue: mic closed, transcribing
+
+Write-ListenLog ("mic='{0}' jobKill={1} background={2:N0} threshold={3:N0} peak={4:N0} speech={5} ms ended={6}" -f `
+    $Mic, $attached, $noise, [Math]::Min([Math]::Max($noise * 4.0, 120), 250), $peak, $speechMs, $ended)
+if (-not $started -or $audio.Length -lt $rate) { exit 0 }   # under ~0.5 s of audio: ignore
+
+$wav = Join-Path $env:TEMP ("listen-{0}.wav" -f [guid]::NewGuid().ToString('N'))
+Write-Wav $audio.ToArray() $wav $rate
+try {
+    $ErrorActionPreference = 'Continue'
+    $text = (& $whisper -m $model -f $wav -nt -np -t 6 2>$null) -join ' '
+} finally { Remove-Item $wav -ErrorAction SilentlyContinue }
+
+# Drop whisper's non-speech tags such as [BLANK_AUDIO] or (wind blowing).
+$text = ($text -replace '\[[^\]]*\]', '' -replace '\([^)]*\)', '' -replace '\s+', ' ').Trim()
+if ($text -match '\w') { $text }
