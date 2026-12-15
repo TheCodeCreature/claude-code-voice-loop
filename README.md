@@ -87,7 +87,7 @@ Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://d
 4. **Run `.\setup.ps1`.** It checks each piece and prints the Stop hook entry with this folder's path. Add `-AddToPath` to put `speak`, `listen`, `mic-off` and `mic-on` on your PATH.
 5. **Add the hook** it printed under `"hooks"` in `~/.claude/settings.json` (see [`settings.example.json`](settings.example.json)).
 6. **Add the rule.** Copy [`rule/spoken-summary.md`](rule/spoken-summary.md) into your Claude Code rules or `CLAUDE.md`, so every reply ends with a `Spoken:` line.
-7. **Pick your mic.** Run `mic-levels` and count aloud after the beep: the device with the highest peak hears you best. Set `CLAUDE_MIC` to its name (the default is `Microphone (Logitech BRIO)`).
+7. **Pick your mic.** Run `mic-levels` and count aloud after the beep: the device with the highest peak hears you best. Set `CLAUDE_MIC` to its name (the default is `Microphone (Logitech BRIO)`). If that mic isn't there or won't open, the listener falls back to the best mic it finds, real mics before virtual ones, and logs the switch. If no mic opens, it plays a low two-tone beep.
 
 ## Settings
 
@@ -104,7 +104,7 @@ Each step is logged to `%TEMP%\claude-voice.log`, including the mic's background
 ## How listening works
 
 - ffmpeg streams 16 kHz mono audio. `listen.ps1` reads 30 ms frames and measures loudness.
-- The background level is the quietest frame of the first 300 ms. Speech is 4× that, clamped to 120–250, for 3 frames in a row. 600 ms of pre-roll keeps the first word.
+- The background level is the quietest of the first 10 non-silent frames (the zeros a mic sends while waking up are skipped). Speech is 4× that, clamped to 120–250, for 3 frames in a row; it also takes 3 loud frames in a row to reset the pause clock, so clicks don't hold the mic open. 600 ms of pre-roll keeps the first word.
 - At each 0.6 s pause, the last 5 s are transcribed in the background, so a phrase like "send it" stops recording at once. If the pause limit arrives while a check is still running, recording waits up to 4 s more for it.
 - ffmpeg runs inside a Windows job object that kills it when the listener exits for any reason (Esc, timeout, crash), so the mic is never left open.
 - Two sessions never talk over each other: a named mutex lets one voice run at a time.

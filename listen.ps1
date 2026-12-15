@@ -7,8 +7,9 @@
 
   - ffmpeg streams 16 kHz mono PCM from a DirectShow mic. It is placed in a Windows job
     object that kills it when this script's process ends, however it ends (Esc, crash, kill).
-  - Speech detection: background = quietest frame of the first 300 ms; trigger = 4x that,
-    clamped 120-250.
+  - Speech detection: background = quietest of the first 10 non-silent frames (the zeros a mic
+    sends while waking up are skipped); trigger = 4x that, clamped 120-250. Speech starts, and
+    later resets the quiet clock, only after 3 loud frames in a row, so clicks don't count.
   - Ending: say an ending phrase at the end and it stops at once: "send it", "stop listening" /
     "mic off", "never mind", or a closing phrase ("all done", "I'm done", "that's all"...).
     Otherwise it stops after -PauseSeconds of quiet (-LongPauseSeconds once you've talked
@@ -21,6 +22,10 @@
   - Preview: while you talk, the audio since the last check is re-transcribed about once a second
     (quick -ac setting) and written to the status file as tentative text for the teleprompter.
   - If %LOCALAPPDATA%\claude-voice\mic-off exists, it never opens the mic (see mic-off / mic-on).
+  - Mic fallback: if -Mic (CLAUDE_MIC, default the Logitech BRIO) quits before sending any audio
+    (unplugged, undocked, held by another app), it lists the DirectShow mics and retries once on
+    the best one: real mics first, virtual ones such as NVIDIA Broadcast last. If none opens, it
+    plays a low two-tone beep and logs "no mic would open".
 #>
 param(
     [double]$WaitSeconds = 6,
@@ -99,20 +104,38 @@ function Get-Rms([byte[]]$b) {
 $rate = 16000; $frameMs = 30; $frameBytes = [int]($rate * 2 * $frameMs / 1000)   # s16le mono
 if ($Beep) { [Console]::Beep(880, 120) }   # cue: the mic is about to open
 
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = 'ffmpeg'
-$psi.Arguments = "-hide_banner -loglevel quiet -f dshow -audio_buffer_size 50 -i audio=`"$Mic`" -ac 1 -ar $rate -f s16le -"
-$psi.UseShellExecute = $false
-$psi.RedirectStandardOutput = $true
-$psi.CreateNoWindow = $true
-$proc = [System.Diagnostics.Process]::Start($psi)
-$attached = [KillOnClose]::Attach($proc.Handle)
+function Start-Recorder([string]$name) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'ffmpeg'
+    $psi.Arguments = "-hide_banner -loglevel quiet -f dshow -audio_buffer_size 50 -i audio=`"$name`" -ac 1 -ar $rate -f s16le -"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $script:attached = [KillOnClose]::Attach($p.Handle)
+    $p
+}
+# DirectShow audio devices Windows has right now (about 0.5 s). Only called when the mic fails to open.
+function Get-AudioDevices {
+    $ErrorActionPreference = 'Continue'
+    & ffmpeg -hide_banner -list_devices true -f dshow -i dummy 2>&1 | ForEach-Object { if ("$_" -match '"([^"]+)" \(audio\)') { $Matches[1] } }
+}
+# The mic to try when $failed won't open: real mics first, virtual ones (which can be silent
+# when their app isn't running) last.
+function Select-FallbackMic([string]$failed) {
+    $all = @(Get-AudioDevices | Where-Object { $_ -ne $failed })
+    $virtual = '(?i)NVIDIA Broadcast|virtual|CABLE|VB-Audio|Voicemeeter|Steam Streaming'
+    @(@($all | Where-Object { $_ -notmatch $virtual }) + @($all | Where-Object { $_ -match $virtual })) | Select-Object -First 1
+}
+
+$proc = Start-Recorder $Mic
 $stream = $proc.StandardOutput.BaseStream
+$retried = $false
 
 $buf = New-Object byte[] $frameBytes
 $audio = New-Object System.IO.MemoryStream
 $pre = New-Object System.Collections.Generic.Queue[byte[]]   # audio kept from just before speech starts
-$frames = 0; $noise = 0.0; $calFrames = 10; $peak = 0.0
+$frames = 0; $noise = 0.0; $calFrames = 10; $calCount = 0; $voiced = 0; $peak = 0.0
 $started = $false; $loudRun = 0; $quietMs = 0; $speechMs = 0
 $ended = 'timeout'; $kw = $null; $kwBase = $null; $checkedThisPause = $false; $hold = $false
 # Live transcript for the teleprompter: each pause check transcribes the audio since the previous
@@ -153,12 +176,36 @@ try {
             if ($n -le 0) { $ended = 'stream closed (mic-off?)'; break }
             $got += $n
         }
-        if ($got -lt $frameBytes) { break }
+        if ($got -lt $frameBytes) {
+            # ffmpeg quit before sending any audio: the mic isn't there (unplugged, undocked) or
+            # another app holds it. Try once more on the best mic Windows does have.
+            if ($frames -eq 0 -and $got -eq 0) {
+                $proc.Dispose(); $proc = $null
+                $fallback = if (-not $retried) { Select-FallbackMic $Mic }
+                $retried = $true
+                if ($fallback) {
+                    Write-ListenLog "mic '$Mic' would not open; trying '$fallback'"
+                    $Mic = $fallback; $ended = 'timeout'
+                    $proc = Start-Recorder $Mic; $stream = $proc.StandardOutput.BaseStream
+                    continue
+                }
+                $ended = 'no mic would open'
+                Write-ListenLog "mic '$Mic' would not open and no other mic is available"
+                if ($Beep) { [Console]::Beep(330, 180); [Console]::Beep(262, 260) }   # cue: no mic
+            }
+            break
+        }
         $frames++
         $elapsedMs = $frames * $frameMs
         $rms = Get-Rms $buf
 
-        if ($frames -le $calFrames) { if ($frames -eq 1 -or $rms -lt $noise) { $noise = $rms }; continue }
+        # Calibrate on real frames only: mics send pure zeros for the first ~100 ms while they wake
+        # up, which used to make the background 0 every time. Give up after ~1 s of zeros (muted mic).
+        if ($calCount -lt $calFrames) {
+            if ($rms -ge 2) { if ($calCount -eq 0 -or $rms -lt $noise) { $noise = $rms }; $calCount++ }
+            elseif ($frames -ge 33) { $calCount = $calFrames }
+            continue
+        }
         $threshold = [Math]::Min([Math]::Max($noise * 4.0, 120), 250)
         if ($rms -gt $peak) { $peak = $rms }
 
@@ -174,7 +221,10 @@ try {
         }
 
         $audio.Write($buf, 0, $buf.Length); $speechMs += $frameMs
-        if ($rms -gt $threshold * 0.5) { $quietMs = 0; $checkedThisPause = $false } else { $quietMs += $frameMs }
+        # Quiet clock: only 3 loud frames in a row (90 ms, as for starting) count as talking again.
+        # A single click or bump, common on a laptop's built-in mic, no longer resets it.
+        if ($rms -gt $threshold * 0.5) { $voiced++ } else { $voiced = 0 }
+        if ($voiced -ge 3) { $quietMs = 0; $checkedThisPause = $false } else { $quietMs += $frameMs }
 
         # Keyword: a finished background check whose text ends with a keyword stops recording now.
         if ($kw -and $kw.HasExited) {
@@ -225,8 +275,7 @@ try {
         if (Test-Path -LiteralPath $micOffFlag) { $ended = 'mic-off flag'; break }
     }
 } finally {
-    if (-not $proc.HasExited) { $proc.Kill() }
-    $proc.Dispose()
+    if ($proc) { if (-not $proc.HasExited) { $proc.Kill() }; $proc.Dispose() }
     if ($kw) { if (-not $kw.HasExited) { $kw.Kill() }; $kw.Dispose(); Remove-Item "$kwBase.wav", "$kwBase.txt" -ErrorAction SilentlyContinue }
     if ($pv) { if (-not $pv.HasExited) { $pv.Kill() }; $pv.Dispose(); Remove-Item "$pvBase.wav", "$pvBase.txt" -ErrorAction SilentlyContinue }
 }

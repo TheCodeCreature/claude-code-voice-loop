@@ -14,7 +14,8 @@
 
   CLAUDE_SPEAK=0   mute everything (no speech, no mic)
   CLAUDE_LISTEN=0  speak only, never open the mic
-  CLAUDE_MIC       DirectShow mic name (default: Microphone (Logitech BRIO))
+  CLAUDE_MIC       DirectShow mic name (default: Microphone (Logitech BRIO); if it won't
+                   open, listen.ps1 falls back to the best mic present)
 #>
 $ErrorActionPreference = 'Stop'
 if ($env:CLAUDE_SPEAK -eq '0') { exit 0 }
