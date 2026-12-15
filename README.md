@@ -96,6 +96,7 @@ Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://d
 | `CLAUDE_SPEAK=0` | No voice and no mic |
 | `CLAUDE_LISTEN=0` | Speak only, never open the mic |
 | `CLAUDE_MIC` | DirectShow mic name to use instead of the Windows default |
+| `CLAUDE_MIC_FILTER` | ffmpeg filter chain that cleans the copy of the audio used to detect speech (default `highpass=f=100,afftdn=nf=-25`; `none` turns it off). What Whisper hears is never filtered. |
 
 The tray menu's "Speak replies" switch does the same as `CLAUDE_SPEAK=0`, without restarting anything: it sets `%LOCALAPPDATA%\claude-voice\speak-off`.
 

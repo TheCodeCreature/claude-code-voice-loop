@@ -22,6 +22,9 @@
   - Preview: while you talk, the audio since the last check is re-transcribed about once a second
     (quick -ac setting) and written to the status file as tentative text for the teleprompter.
   - If %LOCALAPPDATA%\claude-voice\mic-off exists, it never opens the mic (see mic-off / mic-on).
+  - Noise filter: -Filter (CLAUDE_MIC_FILTER, default 'highpass=f=100,afftdn=nf=-25', 'none' to
+    turn off) cleans a second copy of the audio that only the talking/quiet decisions use. What
+    is recorded and transcribed stays raw, because filtered audio made Whisper mishear words.
   - Mic: -Mic (CLAUDE_MIC) if set, otherwise the mic Windows has as default (Sound settings >
     Input), read through Core Audio each round, so nothing is hard-coded.
   - Mic fallback: if that mic quits before sending any audio
@@ -37,6 +40,7 @@ param(
     [double]$MaxSeconds = 300,
     [double]$HoldSeconds = 30,
     [string]$Mic = $env:CLAUDE_MIC,
+    [string]$Filter = $env:CLAUDE_MIC_FILTER,
     [switch]$Beep,
     [string]$LogFile
 )
@@ -147,12 +151,41 @@ function Get-Rms([byte[]]$b) {
 }
 
 $rate = 16000; $frameMs = 30; $frameBytes = [int]($rate * 2 * $frameMs / 1000)   # s16le mono
+# Noise filter for detection only. ffmpeg sends stereo: left = the raw mic (recorded and given to
+# Whisper), right = the same audio through $Filter (only used to decide talking vs quiet).
+# Filtering what Whisper hears costs accuracy ("rests" became "arrests"), so it never does.
+if (-not $Filter) { $Filter = 'highpass=f=100,afftdn=nf=-25' }
+$filtered = $Filter -ne 'none'
+$readBytes = if ($filtered) { $frameBytes * 2 } else { $frameBytes }
+if ($filtered -and -not ('StereoFrame' -as [type])) {
+    $sfDll = Join-Path $root 'vendor\StereoFrame.dll'
+    if (-not (Test-Path -LiteralPath $sfDll)) {
+        Add-Type -OutputAssembly $sfDll -TypeDefinition @'
+using System;
+public static class StereoFrame {
+  // st: interleaved s16le stereo. Copies the left channel into mono; returns the RMS of the right.
+  public static double Split(byte[] st, byte[] mono) {
+    int n = mono.Length / 2; double sum = 0;
+    for (int i = 0; i < n; i++) {
+      mono[2 * i] = st[4 * i]; mono[2 * i + 1] = st[4 * i + 1];
+      double r = (short)(st[4 * i + 2] | (st[4 * i + 3] << 8)); sum += r * r;
+    }
+    return Math.Sqrt(sum / n);
+  }
+}
+'@
+    }
+    Add-Type -Path $sfDll
+}
 if ($Beep) { [Console]::Beep(880, 120) }   # cue: the mic is about to open
 
 function Start-Recorder([string]$name) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'ffmpeg'
-    $psi.Arguments = "-hide_banner -loglevel quiet -f dshow -audio_buffer_size 50 -i audio=`"$name`" -ac 1 -ar $rate -f s16le -"
+    $out = if ($filtered) {
+        "-filter_complex `"[0:a]aresample=$rate,aformat=channel_layouts=mono,asplit[r][d];[d]$Filter[f];[r][f]join=inputs=2:channel_layout=stereo[o]`" -map `"[o]`""
+    } else { "-ac 1 -ar $rate" }
+    $psi.Arguments = "-hide_banner -loglevel quiet -f dshow -audio_buffer_size 50 -i audio=`"$name`" $out -f s16le -"
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.CreateNoWindow = $true
@@ -179,6 +212,7 @@ $stream = $proc.StandardOutput.BaseStream
 $retried = $false
 
 $buf = New-Object byte[] $frameBytes
+$rbuf = New-Object byte[] $readBytes
 $audio = New-Object System.IO.MemoryStream
 $pre = New-Object System.Collections.Generic.Queue[byte[]]   # audio kept from just before speech starts
 $frames = 0; $noise = 0.0; $calFrames = 10; $calCount = 0; $voiced = 0; $peak = 0.0
@@ -217,12 +251,12 @@ function Start-Whisper([int]$from, [int]$threads, [int]$margin, [ref]$baseOut, [
 try {
     while ($true) {
         $got = 0
-        while ($got -lt $frameBytes) {
-            $n = $stream.Read($buf, $got, $frameBytes - $got)
+        while ($got -lt $readBytes) {
+            $n = $stream.Read($rbuf, $got, $readBytes - $got)
             if ($n -le 0) { $ended = 'stream closed (mic-off?)'; break }
             $got += $n
         }
-        if ($got -lt $frameBytes) {
+        if ($got -lt $readBytes) {
             # ffmpeg quit before sending any audio: the mic isn't there (unplugged, undocked) or
             # another app holds it. Try once more on the best mic Windows does have.
             if ($frames -eq 0 -and $got -eq 0) {
@@ -243,7 +277,7 @@ try {
         }
         $frames++
         $elapsedMs = $frames * $frameMs
-        $rms = Get-Rms $buf
+        if ($filtered) { $rms = [StereoFrame]::Split($rbuf, $buf) } else { [Array]::Copy($rbuf, $buf, $frameBytes); $rms = Get-Rms $buf }
 
         # Calibrate on real frames only: mics send pure zeros for the first ~100 ms while they wake
         # up, which used to make the background 0 every time. Give up after ~1 s of zeros (muted mic).
@@ -327,8 +361,8 @@ try {
 }
 if ($Beep -and $started) { [Console]::Beep(520, 100); [Console]::Beep(440, 140) }   # cue: mic closed, transcribing
 
-Write-ListenLog ("mic='{0}' jobKill={1} background={2:N0} threshold={3:N0} peak={4:N0} speech={5} ms ended={6}" -f `
-    $Mic, $attached, $noise, [Math]::Min([Math]::Max($noise * 4.0, 120), 250), $peak, $speechMs, $ended)
+Write-ListenLog ("mic='{0}' filter={7} jobKill={1} background={2:N0} threshold={3:N0} peak={4:N0} speech={5} ms ended={6}" -f `
+    $Mic, $attached, $noise, [Math]::Min([Math]::Max($noise * 4.0, 120), 250), $peak, $speechMs, $ended, $(if ($filtered) { $Filter } else { "none" }))
 if (-not $started -or $audio.Length -lt $rate) { Set-VoiceStatus 'idle'; exit 0 }   # under ~0.5 s of audio: ignore
 Set-VoiceStatus 'transcribing' 0 -1 0 $textJson $lastJson
 
