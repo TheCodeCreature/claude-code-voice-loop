@@ -87,7 +87,7 @@ Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://d
 4. **Run `.\setup.ps1`.** It checks each piece and prints the Stop hook entry with this folder's path. Add `-AddToPath` to put `speak`, `listen`, `mic-off` and `mic-on` on your PATH.
 5. **Add the hook** it printed under `"hooks"` in `~/.claude/settings.json` (see [`settings.example.json`](settings.example.json)).
 6. **Add the rule.** Copy [`rule/spoken-summary.md`](rule/spoken-summary.md) into your Claude Code rules or `CLAUDE.md`, so every reply ends with a `Spoken:` line.
-7. **Pick your mic.** Run `mic-levels` and count aloud after the beep: the device with the highest peak hears you best. Set `CLAUDE_MIC` to its name (the default is `Microphone (Logitech BRIO)`). If that mic isn't there or won't open, the listener falls back to the best mic it finds, real mics before virtual ones, and logs the switch. If no mic opens, it plays a low two-tone beep.
+7. **Pick your mic.** Run `mic-levels` and count aloud after the beep: the device with the highest peak hears you best. Make it the default input in Windows Sound settings: the listener uses whatever Windows has as default, so there's nothing to configure. To pin a different one, set `CLAUDE_MIC` to its name. If the mic isn't there or won't open, the listener falls back to the best mic it finds, real mics before virtual ones, and logs the switch. If no mic opens, it plays a low two-tone beep.
 
 ## Settings
 
@@ -95,7 +95,7 @@ Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://d
 |---|---|
 | `CLAUDE_SPEAK=0` | No voice and no mic |
 | `CLAUDE_LISTEN=0` | Speak only, never open the mic |
-| `CLAUDE_MIC` | DirectShow mic name |
+| `CLAUDE_MIC` | DirectShow mic name to use instead of the Windows default |
 
 The tray menu's "Speak replies" switch does the same as `CLAUDE_SPEAK=0`, without restarting anything: it sets `%LOCALAPPDATA%\claude-voice\speak-off`.
 

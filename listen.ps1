@@ -22,7 +22,9 @@
   - Preview: while you talk, the audio since the last check is re-transcribed about once a second
     (quick -ac setting) and written to the status file as tentative text for the teleprompter.
   - If %LOCALAPPDATA%\claude-voice\mic-off exists, it never opens the mic (see mic-off / mic-on).
-  - Mic fallback: if -Mic (CLAUDE_MIC, default the Logitech BRIO) quits before sending any audio
+  - Mic: -Mic (CLAUDE_MIC) if set, otherwise the mic Windows has as default (Sound settings >
+    Input), read through Core Audio each round, so nothing is hard-coded.
+  - Mic fallback: if that mic quits before sending any audio
     (unplugged, undocked, held by another app), it lists the DirectShow mics and retries once on
     the best one: real mics first, virtual ones such as NVIDIA Broadcast last. If none opens, it
     plays a low two-tone beep and logs "no mic would open".
@@ -42,7 +44,6 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $whisper = Join-Path $root 'vendor\whisper\whisper-cli.exe'
 $model = Join-Path $root 'vendor\models\ggml-base.en.bin'
-if (-not $Mic) { $Mic = 'Microphone (Logitech BRIO)' }
 $micOffFlag = Join-Path $env:LOCALAPPDATA 'claude-voice\mic-off'
 # Phrases live in phrases.ps1, shared with voice-loop.ps1. Ending phrases stop recording at once.
 . (Join-Path $root 'phrases.ps1')
@@ -87,6 +88,50 @@ public static class KillOnClose {
     Add-Type -Path $dll
 }
 
+# The mic Windows has set as default (Sound settings > Input), via Core Audio. Compiled once
+# and cached next to this script, like KillOnClose. Returns $null if there is no default mic.
+$micDll = Join-Path $root 'vendor\DefaultMic.dll'
+if (-not ('DefaultMic' -as [type])) {
+    if (-not (Test-Path -LiteralPath $micDll)) {
+        Add-Type -OutputAssembly $micDll -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCom {}
+[ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDeviceEnumerator {
+  [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IntPtr devices);
+  [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice device);
+}
+[ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDevice {
+  [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, out IntPtr o);
+  [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
+}
+[ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPropertyStore {
+  [PreserveSig] int GetCount(out int c);
+  [PreserveSig] int GetAt(int i, out PropertyKey k);
+  [PreserveSig] int GetValue(ref PropertyKey k, out PropVariant v);
+}
+[StructLayout(LayoutKind.Sequential)] struct PropertyKey { public Guid fmtid; public int pid; }
+[StructLayout(LayoutKind.Explicit)] struct PropVariant { [FieldOffset(0)] public short vt; [FieldOffset(8)] public IntPtr p; }
+public static class DefaultMic {
+  // eCapture = 1, eConsole = 0 (the "default device" in Sound settings). PKEY_Device_FriendlyName.
+  public static string Name() {
+    var e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+    IMMDevice d; if (e.GetDefaultAudioEndpoint(1, 0, out d) != 0 || d == null) return null;
+    IPropertyStore s; if (d.OpenPropertyStore(0, out s) != 0) return null;
+    var k = new PropertyKey { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+    PropVariant v; if (s.GetValue(ref k, out v) != 0 || v.vt != 31) return null;   // 31 = VT_LPWSTR
+    return Marshal.PtrToStringUni(v.p);
+  }
+}
+'@
+    }
+    Add-Type -Path $micDll
+}
+# CLAUDE_MIC wins; otherwise follow Windows' default mic, so changing it in Sound settings is enough.
+if (-not $Mic) { try { $Mic = [DefaultMic]::Name() } catch { $Mic = $null } }
+
 function Write-Wav([byte[]]$data, [string]$path, [int]$rate) {
     $fs = [System.IO.File]::Create($path); $w = New-Object System.IO.BinaryWriter($fs)
     $w.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $w.Write([int](36 + $data.Length))
@@ -128,6 +173,7 @@ function Select-FallbackMic([string]$failed) {
     @(@($all | Where-Object { $_ -notmatch $virtual }) + @($all | Where-Object { $_ -match $virtual })) | Select-Object -First 1
 }
 
+if (-not $Mic) { $Mic = Select-FallbackMic ''; Write-ListenLog "no default mic set in Windows; trying '$Mic'" }
 $proc = Start-Recorder $Mic
 $stream = $proc.StandardOutput.BaseStream
 $retried = $false
