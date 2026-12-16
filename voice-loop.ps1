@@ -97,7 +97,7 @@ try {
     if (Test-Path -LiteralPath $speak) { & $speak $spoken.Trim() | Out-Null }
     if (-not $closing -and $env:CLAUDE_LISTEN -ne '0' -and (Test-Path -LiteralPath $listen)) {
         Write-VoiceLog 'listen: mic open'
-        $heard = (& $listen -Beep -WaitSeconds 6 -PauseSeconds 2 -LongPauseSeconds 5 -DictationAfter 5 -MaxSeconds 300 -LogFile $logFile) -join ' '
+        $heard = (& $listen -Beep -WaitSeconds 10 -PauseSeconds 5 -LongPauseSeconds 5 -DictationAfter 5 -MaxSeconds 300 -LogFile $logFile) -join ' '
         Write-VoiceLog "listen: heard [$heard]"
     }
 } finally {

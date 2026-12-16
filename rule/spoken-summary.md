@@ -18,7 +18,7 @@ Spoken: <one or two short sentences>
 
 ## Replies that come back by voice
 
-After the spoken line plays, the hook beeps and listens for about 6 seconds. If the user talks, their words come back as a Stop-hook message: *"The user replied by voice (transcribed locally by Whisper, so words may be misheard): "…""*. Treat it as their next message.
+After the spoken line plays, the hook beeps and listens: you have about 10 seconds to start, and a 5-second pause ends your reply. If the user talks, their words come back as a Stop-hook message: *"The user replied by voice (transcribed locally by Whisper, so words may be misheard): "…""*. Treat it as their next message.
 
 - **Misheard words are possible.** When a transcript is garbled or ambiguous, ask a short spoken question rather than guessing.
 - **Approvals by voice:** before running code the user didn't directly ask for, or pushing, posting, deleting or sending, repeat back what you understood in the `Spoken:` line ("You want me to push the branch to origin, right?") and act only on a clear yes in the next reply. Routine follow-ups ("continue", "next section") need no read-back.

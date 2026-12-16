@@ -31,7 +31,7 @@ An ending phrase only counts once you stop talking after it. If you keep talking
 
 | Say at the end | What happens |
 |---|---|
-| *(just stop talking)* | After a 2 s pause (5 s once you've talked for 5 s), your words are sent. |
+| *(just stop talking)* | After a 5 s pause, your words are sent. When the mic first opens, you have 10 s to start talking. |
 | "send it" | The mic closes at once and your words are sent. |
 | "never mind" | The mic closes at once and nothing is sent. |
 | "all done", "I'm done", "we're done", "done for now", "that's all" | Your words are sent. Claude's reply is spoken, but the mic doesn't reopen after it. |

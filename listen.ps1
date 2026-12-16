@@ -37,8 +37,8 @@
     plays a low two-tone beep and logs "no mic would open".
 #>
 param(
-    [double]$WaitSeconds = 6,
-    [double]$PauseSeconds = 2.0,
+    [double]$WaitSeconds = 10,
+    [double]$PauseSeconds = 5.0,
     [double]$LongPauseSeconds = 5.0,
     [double]$DictationAfter = 5,
     [double]$MaxSeconds = 300,
@@ -220,7 +220,7 @@ $buf = New-Object byte[] $frameBytes
 $rbuf = New-Object byte[] $readBytes
 $audio = New-Object System.IO.MemoryStream
 $pre = New-Object System.Collections.Generic.Queue[byte[]]   # audio kept from just before speech starts
-$frames = 0; $noise = 0.0; $calFrames = 10; $calCount = 0; $voiced = 0; $peak = 0.0
+$waitFromMs = 0; $frames = 0; $noise = 0.0; $calFrames = 10; $calCount = 0; $voiced = 0; $peak = 0.0
 $started = $false; $loudRun = 0; $quietMs = 0; $speechMs = 0
 $ended = 'timeout'; $kw = $null; $kwBase = $null; $checkedThisPause = $false; $hold = $false
 # Keyword grace: $spokeSinceCheck notes talking after the running pause check began (so a phrase
@@ -289,9 +289,13 @@ try {
 
         # Calibrate on real frames only: mics send pure zeros for the first ~100 ms while they wake
         # up, which used to make the background 0 every time. Give up after ~1 s of zeros (muted mic).
+        # The wait for you to start counts from when calibration ends, so the full -WaitSeconds is
+        # yours; until then the teleprompter shows the whole countdown, not one already running.
         if ($calCount -lt $calFrames) {
             if ($rms -ge 2) { if ($calCount -eq 0 -or $rms -lt $noise) { $noise = $rms }; $calCount++ }
             elseif ($frames -ge 33) { $calCount = $calFrames }
+            if ($calCount -ge $calFrames) { $waitFromMs = $elapsedMs }
+            if ($frames % 4 -eq 0) { Set-VoiceStatus 'listening' 0 $WaitSeconds $WaitSeconds }
             continue
         }
         $threshold = [Math]::Min([Math]::Max($noise * 4.0, 120), 250)
@@ -303,8 +307,8 @@ try {
             if ($loudRun -ge 3) {
                 $started = $true
                 foreach ($f in $pre) { $audio.Write($f, 0, $f.Length) }
-            } elseif ($elapsedMs -gt $WaitSeconds * 1000) { $ended = 'no speech'; break }
-            if ($frames % 4 -eq 0) { Set-VoiceStatus 'listening' ($rms / 1500) ($WaitSeconds - $elapsedMs / 1000) $WaitSeconds }
+            } elseif (($elapsedMs - $waitFromMs) -gt $WaitSeconds * 1000) { $ended = 'no speech'; break }
+            if ($frames % 4 -eq 0) { Set-VoiceStatus 'listening' ($rms / 1500) ($WaitSeconds - ($elapsedMs - $waitFromMs) / 1000) $WaitSeconds }
             continue
         }
 
