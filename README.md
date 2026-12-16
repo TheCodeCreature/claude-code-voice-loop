@@ -27,6 +27,8 @@ sequenceDiagram
 
 Phrases count when they come at the **end** of what you say. The lists live in [`phrases.ps1`](phrases.ps1).
 
+An ending phrase only counts once you stop talking after it. If you keep talking within 1.5 s ("…let me send it, *to Kiki after lunch*"), it was part of your sentence: the mic stays open and the words stay in your message. Usually you won't notice the wait, because recognising the phrase takes about as long. When it doesn't, a soft tick means the mic is about to close. Saying a phrase on its own works the same way: "all done" by itself sends nothing and closes the mic.
+
 | Say at the end | What happens |
 |---|---|
 | *(just stop talking)* | After a 2 s pause (5 s once you've talked for 5 s), your words are sent. |
@@ -36,7 +38,7 @@ Phrases count when they come at the **end** of what you say. The lists live in [
 | "stop listening", "mic off" | Your words are sent, and the mic stays off until you run `mic-on`. |
 | "hold on", "wait a second", "one moment", "give me a minute" | Not an ending: a short high beep, then up to 30 s of quiet is allowed before the mic closes. |
 
-**Beeps:** a high beep means the mic is open, a higher short beep means it's holding, and a falling two-tone beep means it closed and is transcribing. The recording cap is 5 minutes.
+**Beeps:** a high beep means the mic is open, a higher short beep means it's holding, a soft tick means an ending phrase was heard and the mic closes unless you keep talking, and a falling two-tone beep means it closed and is transcribing. The recording cap is 5 minutes.
 
 **Kill switch:** `mic-off` stops any recording at once and keeps the mic off (Claude's replies are still spoken). It then asks Windows which apps are still using a mic. `mic-on` turns listening back on. Bind `mic-off.cmd` to a hotkey through a Start menu shortcut for a hardware-free off switch.
 
@@ -112,7 +114,7 @@ Each step is logged to `%TEMP%\claude-voice.log`, including the mic's background
 
 - ffmpeg streams 16 kHz mono audio. `listen.ps1` reads 30 ms frames and measures loudness.
 - The background level is the quietest of the first 10 non-silent frames (the zeros a mic sends while waking up are skipped). Speech is 4× that, clamped to 120–250, for 3 frames in a row; it also takes 3 loud frames in a row to reset the pause clock, so clicks don't hold the mic open. 600 ms of pre-roll keeps the first word.
-- At each 0.6 s pause, the last 5 s are transcribed in the background, so a phrase like "send it" stops recording at once. If the pause limit arrives while a check is still running, recording waits up to 4 s more for it.
+- At each 0.6 s pause, the audio since the previous pause is transcribed in the background, so a phrase like "send it" stops recording soon after you finish. If you talked again after the pause, or start again within `-GraceSeconds` (1.5 s), the phrase is treated as part of the sentence. If the pause limit arrives while a check is still running, recording waits up to 4 s more for it.
 - ffmpeg runs inside a Windows job object that kills it when the listener exits for any reason (Esc, timeout, crash), so the mic is never left open.
 - Two sessions never talk over each other: a named mutex lets one voice run at a time.
 

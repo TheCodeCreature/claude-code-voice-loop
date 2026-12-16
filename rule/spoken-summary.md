@@ -23,11 +23,12 @@ After the spoken line plays, the hook beeps and listens for about 6 seconds. If 
 - **Misheard words are possible.** When a transcript is garbled or ambiguous, ask a short spoken question rather than guessing.
 - **Approvals by voice:** before running code the user didn't directly ask for, or pushing, posting, deleting or sending, repeat back what you understood in the `Spoken:` line ("You want me to push the branch to origin, right?") and act only on a clear yes in the next reply. Routine follow-ups ("continue", "next section") need no read-back.
 - **Phrases at the end of what the user says** (the list is in `phrases.ps1`):
-    - **"send it"** closes the mic at once and sends. The phrase is stripped.
+    - A phrase counts only if the user then stays quiet for about 1.5 s. If they keep talking, it was part of their sentence and stays in the transcript, so a phrase in the middle of a voice reply is just words.
+    - **"send it"** closes the mic and sends. The phrase is stripped.
     - **"stop listening"** or **"mic off"** sends what came before it, then keeps the mic off. The hook note says so; don't expect voice replies until they run `mic-on`.
-    - **"never mind"** closes the mic at once and sends nothing.
-    - **A closing phrase** ("all done", "I'm done", "we're done", "done for now", "that's all") closes the mic at once and sends what came before it. The hook note says it's their last word for now. Answer it and ask nothing: the reply's `Spoken:` line still plays, but the mic doesn't reopen after it.
+    - **"never mind"** closes the mic and sends nothing.
+    - **A closing phrase** ("all done", "I'm done", "we're done", "done for now", "that's all") closes the mic and sends what came before it; said on its own, it sends nothing. The hook note says it's their last word for now. Answer it and ask nothing: the reply's `Spoken:` line still plays, but the mic doesn't reopen after it.
     - **"hold on"** or **"wait a second"** (also "one moment", "give me a minute") at a pause plays a short high beep and allows up to 30 seconds of quiet before the mic closes. The words are sent as usual; "hold on" in a transcript isn't an instruction to you.
 - **Ending a round without sending:** silence, "never mind" at the end, a closing phrase on its own, or a whole reply of "I'll type".
-- **Tray icon:** `tray.cmd` shows the round's state next to Wi-Fi, with a menu for mic off/on and spoken replies on/off.
+- **Tray icon:** `tray.cmd` shows the round's state next to Wi-Fi, with a menu for mic off/on and spoken replies on/off. Run once, it sets up the hook and starts at sign-in; the hook restarts it if it isn't running.
 - **Kill switch:** `mic-off` stops any recording now and keeps the mic off. `mic-on` re-enables it. If the user asks whether the mic is off, run `mic-off`; its output reports what Windows says is using a mic.

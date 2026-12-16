@@ -10,8 +10,12 @@
   - Speech detection: background = quietest of the first 10 non-silent frames (the zeros a mic
     sends while waking up are skipped); trigger = 4x that, clamped 120-250. Speech starts, and
     later resets the quiet clock, only after 3 loud frames in a row, so clicks don't count.
-  - Ending: say an ending phrase at the end and it stops at once: "send it", "stop listening" /
+  - Ending: say an ending phrase at the end and it stops: "send it", "stop listening" /
     "mic off", "never mind", or a closing phrase ("all done", "I'm done", "that's all"...).
+    It only counts if you then stay quiet for -GraceSeconds. Keep talking within that time and
+    the phrase was part of your sentence: recording carries on and the words stay in the text.
+    The pause check itself takes 1-2 s, so usually the grace time has already passed when the
+    phrase is recognised and the mic closes at once; otherwise a soft tick marks the wait.
     Otherwise it stops after -PauseSeconds of quiet (-LongPauseSeconds once you've talked
     -DictationAfter seconds), or at -MaxSeconds.
   - Hold: "hold on" / "wait a second" / "one moment" / "give me a minute" at a pause beeps once
@@ -39,6 +43,7 @@ param(
     [double]$DictationAfter = 5,
     [double]$MaxSeconds = 300,
     [double]$HoldSeconds = 30,
+    [double]$GraceSeconds = 1.5,
     [string]$Mic = $env:CLAUDE_MIC,
     [string]$Filter = $env:CLAUDE_MIC_FILTER,
     [switch]$Beep,
@@ -218,6 +223,9 @@ $pre = New-Object System.Collections.Generic.Queue[byte[]]   # audio kept from j
 $frames = 0; $noise = 0.0; $calFrames = 10; $calCount = 0; $voiced = 0; $peak = 0.0
 $started = $false; $loudRun = 0; $quietMs = 0; $speechMs = 0
 $ended = 'timeout'; $kw = $null; $kwBase = $null; $checkedThisPause = $false; $hold = $false
+# Keyword grace: $spokeSinceCheck notes talking after the running pause check began (so a phrase
+# it finds was mid-sentence); $armed holds a phrase that is waiting out the rest of -GraceSeconds.
+$spokeSinceCheck = $false; $armed = $null; $graceMs = $GraceSeconds * 1000
 # Live transcript for the teleprompter: each pause check transcribes the audio since the previous
 # one ($segStart..$kwEnd, in bytes of $audio), so pieces join without gaps or overlaps.
 $segStart = 0; $kwEnd = 0; $liveText = ''; $liveLast = ''; $textJson = '""'; $lastJson = '""'
@@ -304,9 +312,17 @@ try {
         # Quiet clock: only 3 loud frames in a row (90 ms, as for starting) count as talking again.
         # A single click or bump, common on a laptop's built-in mic, no longer resets it.
         if ($rms -gt $threshold * 0.5) { $voiced++ } else { $voiced = 0 }
-        if ($voiced -ge 3) { $quietMs = 0; $checkedThisPause = $false } else { $quietMs += $frameMs }
+        if ($voiced -ge 3) {
+            $quietMs = 0; $checkedThisPause = $false
+            if ($kw) { $spokeSinceCheck = $true }
+            if ($armed) { Write-ListenLog "'$armed' was mid-sentence (talking resumed): kept listening"; $armed = $null }
+        } else { $quietMs += $frameMs }
 
-        # Keyword: a finished background check whose text ends with a keyword stops recording now.
+        # An ending phrase that has now had -GraceSeconds of quiet after it ends the recording.
+        if ($armed -and $quietMs -ge $graceMs) { $ended = "keyword '$armed'"; break }
+
+        # Keyword: a finished background check whose text ends with an ending phrase stops
+        # recording, unless talking resumed after it (then it was part of the sentence).
         if ($kw -and $kw.HasExited) {
             $txt = Read-WhisperText $kwBase
             $kw.Dispose(); $kw = $null
@@ -316,7 +332,15 @@ try {
             if ($txt -match '\w') { $liveText = ($liveText + ' ' + $txt).Trim() }
             $liveLast = ''
             $textJson = ConvertTo-VoiceJson $liveText; $lastJson = '""'
-            if ($txt -match $keyword) { $ended = "keyword '$($Matches[1])'"; break }
+            if ($txt -match $keyword) {
+                $phrase = $Matches[1]
+                if ($spokeSinceCheck) { Write-ListenLog "'$phrase' was mid-sentence (talking resumed): kept listening" }
+                elseif ($quietMs -ge $graceMs) { $ended = "keyword '$phrase'"; break }
+                else {
+                    $armed = $phrase
+                    if ($Beep) { [Console]::Beep(660, 40) }   # cue: soft tick, closing unless you keep talking
+                }
+            }
             if (-not $hold -and $txt -match $holdWords) {
                 $hold = $true
                 Write-ListenLog "hold '$($Matches[1])': quiet limit now $HoldSeconds s"
@@ -326,7 +350,7 @@ try {
         # At each 0.6 s pause, transcribe the audio since the last check in the background:
         # its text feeds the teleprompter, and its ending is checked for phrases.
         if (-not $kw -and -not $checkedThisPause -and $quietMs -ge 600) {
-            $checkedThisPause = $true
+            $checkedThisPause = $true; $spokeSinceCheck = $false
             $kw = Start-Whisper $segStart 6 160 ([ref]$kwBase) ([ref]$kwEnd)
         }
         # Preview: a finished preview of the current piece becomes its tentative text.
