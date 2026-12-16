@@ -66,7 +66,13 @@ It also pops up by itself when the mic opens, without taking focus from what you
 
 ### Menu
 
-Right-click for the menu: turn the mic off or on, switch spoken replies on or off, switch the teleprompter's pop-up on or off, open the log, test mic levels, or exit. Windows first puts new icons behind the up-arrow, so drag it out onto the taskbar to keep it visible. To start it at sign-in, put a shortcut to `tray.cmd` in `shell:startup`.
+Right-click for the menu: turn the mic off or on, switch spoken replies on or off, switch the teleprompter's pop-up on or off, open the log, test mic levels, or exit. It also has **Start at sign-in** (ticked after the first run) and, when the hook is missing from Claude Code's settings, **Add the Claude Code hook**. Windows first puts new icons behind the up-arrow, so drag it out onto the taskbar to keep it visible.
+
+### One app
+
+`tray.cmd` is the only thing you run. The first time, the tray sets itself up ([`install.ps1`](install.ps1)): it adds the Stop hook to Claude Code's `settings.json` (in `CLAUDE_CONFIG_DIR` if set, else `~\.claude`, backed up first to `settings.json.voice-loop.bak`), registers itself to start at sign-in (`HKCU\...\Run\ClaudeVoiceLoop`), and shows a balloon saying what it did and which speech tools are missing. If a hook that runs a `voice-loop.ps1` is already there, it leaves `settings.json` alone. After the first run, the menu owns both settings, so turning one off sticks.
+
+The hook keeps the tray alive: each time Claude finishes a reply, `voice-loop.ps1` checks for the tray's mutex and, if the tray isn't running (crashed, exited, never started), starts it hidden with `-NoSetup`, which changes no settings. Set `CLAUDE_TRAY=0` to turn that off. Anything that would stop the tray is written to the voice log.
 
 The hook and listener write their state to `%LOCALAPPDATA%\claude-voice\live.json` ([`status.ps1`](status.ps1)). The tray only reads that file, so closing or crashing it never affects recording. If a round is cut off (Esc, timeout), the tray sees the writer is gone and goes back to ready. The previews cost CPU only while you speak: about half a second of Whisper per second of talk, on 8 threads, sized to the clip with Whisper's `-ac` option. Keyword detection still uses only the full pass at pauses, so a preview cut off mid-word never triggers "send it".
 ## Setup
@@ -84,10 +90,9 @@ Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://d
     | `vendor\voices\` | a Piper voice: the `.onnx` file and its `.onnx.json`, e.g. [lessac medium](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/lessac/medium) |
 
 3. **Install ffmpeg** and make sure it's on PATH (`winget install Gyan.FFmpeg`).
-4. **Run `.\setup.ps1`.** It checks each piece and prints the Stop hook entry with this folder's path. Add `-AddToPath` to put `speak`, `listen`, `mic-off` and `mic-on` on your PATH.
-5. **Add the hook** it printed under `"hooks"` in `~/.claude/settings.json` (see [`settings.example.json`](settings.example.json)).
-6. **Add the rule.** Copy [`rule/spoken-summary.md`](rule/spoken-summary.md) into your Claude Code rules or `CLAUDE.md`, so every reply ends with a `Spoken:` line.
-7. **Pick your mic.** Run `mic-levels` and count aloud after the beep: the device with the highest peak hears you best. Make it the default input in Windows Sound settings: the listener uses whatever Windows has as default, so there's nothing to configure. To pin a different one, set `CLAUDE_MIC` to its name. If the mic isn't there or won't open, the listener falls back to the best mic it finds, real mics before virtual ones, and logs the switch. If no mic opens, it plays a low two-tone beep.
+4. **Run `tray.cmd`.** On first run it adds the Stop hook to Claude Code's settings, sets itself to start at sign-in, and says if anything is missing (see [One app](#one-app)). To do this from a terminal instead, `.\setup.ps1` checks each piece; `-InstallHook` adds the hook ([`settings.example.json`](settings.example.json) shows the entry) and `-AddToPath` puts `speak`, `listen`, `mic-off` and `mic-on` on your PATH.
+5. **Add the rule.** Copy [`rule/spoken-summary.md`](rule/spoken-summary.md) into your Claude Code rules or `CLAUDE.md`, so every reply ends with a `Spoken:` line.
+6. **Pick your mic.** Run `mic-levels` and count aloud after the beep: the device with the highest peak hears you best. Make it the default input in Windows Sound settings: the listener uses whatever Windows has as default, so there's nothing to configure. To pin a different one, set `CLAUDE_MIC` to its name. If the mic isn't there or won't open, the listener falls back to the best mic it finds, real mics before virtual ones, and logs the switch. If no mic opens, it plays a low two-tone beep.
 
 ## Settings
 
@@ -96,6 +101,7 @@ Requires Windows, Windows PowerShell 5.1 (built in), and [Claude Code](https://d
 | `CLAUDE_SPEAK=0` | No voice and no mic |
 | `CLAUDE_LISTEN=0` | Speak only, never open the mic |
 | `CLAUDE_MIC` | DirectShow mic name to use instead of the Windows default |
+| `CLAUDE_TRAY=0` | The hook doesn't restart the tray icon when it isn't running |
 | `CLAUDE_MIC_FILTER` | ffmpeg filter chain that cleans the copy of the audio used to detect speech (default `highpass=f=100,afftdn=nf=-25`; `none` turns it off). What Whisper hears is never filtered. |
 
 The tray menu's "Speak replies" switch does the same as `CLAUDE_SPEAK=0`, without restarting anything: it sets `%LOCALAPPDATA%\claude-voice\speak-off`.

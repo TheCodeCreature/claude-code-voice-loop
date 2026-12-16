@@ -14,18 +14,31 @@
   focus, and hides once the round ends. Right-click for the menu: mic off/on, speak replies
   on/off, teleprompter pop-up on/off, open the log, test mic levels, exit. One copy runs at a time.
 
+  It is also the installer (install.ps1). The first time it runs it adds the Stop hook to Claude
+  Code's settings.json and registers itself to start at sign-in ("Start at sign-in" in the menu
+  turns that off). Later starts offer to re-add the hook if it's gone, and say which speech tools
+  are missing. The hook itself (voice-loop.ps1) restarts the tray, with -NoSetup, when it finds it
+  not running. Errors that would stop the tray go to the voice log.
+
   Start it with tray.cmd (no console window). -RenderIcons / -RenderFlyout -OutDir <folder> save
   the state icons or the flyout's states as PNGs instead, to check the drawing.
 #>
-param([switch]$RenderIcons, [switch]$RenderFlyout, [string]$OutDir, [int]$Size = 32)
+param([switch]$RenderIcons, [switch]$RenderFlyout, [string]$OutDir, [int]$Size = 32, [switch]$NoSetup)
 $ErrorActionPreference = 'Stop'
+$logFile = Join-Path $env:TEMP 'claude-voice.log'
+function Write-TrayLog([string]$msg) {
+    try { Add-Content -LiteralPath $logFile -Value ("{0:HH:mm:ss.fff} tray: {1}" -f (Get-Date), $msg) -Encoding UTF8 } catch {}
+}
+# A hidden window has nowhere to show an error, so anything that would stop the tray is logged.
+trap { Write-TrayLog "stopped by error: $_ (line $($_.InvocationInfo.ScriptLineNumber))"; break }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $root = $PSScriptRoot
 . (Join-Path $root 'status.ps1')
+. (Join-Path $root 'install.ps1')
 $micOffFlag = Join-Path $VoiceStateDir 'mic-off'
 $speakOffFlag = Join-Path $VoiceStateDir 'speak-off'
 $prompterOffFlag = Join-Path $VoiceStateDir 'prompter-off'
-$logFile = Join-Path $env:TEMP 'claude-voice.log'
+$setupDoneFlag = Join-Path $VoiceStateDir 'setup-done'
 
 # The flyout is C# (flyout.cs), compiled once into vendor\ and reused. The file name carries a
 # hash of the source, so an edited flyout.cs compiles afresh.
@@ -135,6 +148,7 @@ if ($RenderIcons) {
 $created = $false
 $single = New-Object Threading.Mutex($true, 'Local\ClaudeVoiceTray', [ref]$created)
 if (-not $created) { return }
+Write-TrayLog $(if ($NoSetup) { 'started by the hook' } else { 'started' })
 
 $scale = [VoiceFlyout]::MakeDpiAware()   # before any window: sharp text on scaled displays
 $icons = @{}
@@ -206,6 +220,9 @@ $miPrompter = New-Object Windows.Forms.ToolStripMenuItem 'Show teleprompter whil
 $miLog = $menu.Items.Add('Open voice log')
 $miLevels = $menu.Items.Add('Test mic levels')
 [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+$miAutostart = New-Object Windows.Forms.ToolStripMenuItem 'Start at sign-in'; [void]$menu.Items.Add($miAutostart)
+$miHook = $menu.Items.Add('Add the Claude Code hook')
+[void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
 $miExit = $menu.Items.Add('Exit tray icon')
 $notify.ContextMenuStrip = $menu
 
@@ -214,7 +231,24 @@ $menu.add_Opening({
     $miMic.Text = if ($v.MicOff) { 'Turn mic on' } else { 'Turn mic off   (Ctrl+Alt+M)' }
     $miSpeak.Checked = -not $v.Muted
     $miPrompter.Checked = -not (Test-Path -LiteralPath $prompterOffFlag)
+    $miAutostart.Checked = Test-VoiceAutostart
+    $miHook.Visible = -not (Test-VoiceHook)
 })
+$miAutostart.add_Click({
+    $on = -not (Test-VoiceAutostart)
+    if (Set-VoiceAutostart $root $on) { Write-TrayLog "start at sign-in: $(if ($on) { 'on' } else { 'off' })" }
+})
+function Add-HookFromTray {
+    $r = Install-VoiceHook $root
+    Write-TrayLog "Claude Code hook: $r"
+    $msg = switch -Wildcard ($r) {
+        'added'   { 'Added to Claude Code. New Claude sessions will speak and listen.' }
+        'present' { 'Claude Code already has the hook.' }
+        default   { "Couldn't add it: $r" }
+    }
+    $notify.ShowBalloonTip(6000, 'Voice loop hook', $msg, $(if ($r -like 'failed*') { 'Warning' } else { 'Info' }))
+}
+$miHook.add_Click({ Add-HookFromTray })
 $miPrompter.add_Click({
     if (Test-Path -LiteralPath $prompterOffFlag) { Remove-Item -LiteralPath $prompterOffFlag -ErrorAction SilentlyContinue }
     else { New-Item -ItemType Directory -Force $VoiceStateDir | Out-Null; Set-Content -LiteralPath $prompterOffFlag -Value (Get-Date -Format o) }
@@ -255,9 +289,40 @@ $timer.add_Tick({
             -not (Test-Path -LiteralPath $prompterOffFlag)) { $flyout.ShowAuto() }
         if (-not $active -and $flyout.Visible -and $flyout.AutoShown) { $flyout.Hide() }
         $script:lastState = $v.State
-    } catch { }
+    } catch {
+        # Keep running, but leave a trace. Log each distinct error once, not every 150 ms.
+        if ("$_" -ne $script:lastTickError) { $script:lastTickError = "$_"; Write-TrayLog "tick error: $_" }
+    }
 })
+$script:lastTickError = ''
 $timer.Start()
 
+# ---------- Self-setup ----------
+# First run (tray.cmd, not the hook): add the hook and turn on start at sign-in. After that, the
+# menu owns both, so turning either off sticks. A tray the hook started (-NoSetup) changes nothing.
+if (-not $NoSetup) {
+    if (-not (Test-Path -LiteralPath $setupDoneFlag)) {
+        $hookResult = Install-VoiceHook $root
+        $autoOk = Set-VoiceAutostart $root $true
+        Write-TrayLog "first-run setup: hook $hookResult, start at sign-in $(if ($autoOk) { 'on' } else { 'failed' })"
+        if ($hookResult -notlike 'failed*' -and $autoOk) {
+            New-Item -ItemType Directory -Force $VoiceStateDir | Out-Null
+            Set-Content -LiteralPath $setupDoneFlag -Value (Get-Date -Format o)
+            $notify.ShowBalloonTip(6000, 'Voice loop is set up',
+                "Claude Code hook: $hookResult. Starts at sign-in. Drag this icon onto the taskbar to keep it in view.", 'Info')
+        } else {
+            $notify.ShowBalloonTip(8000, 'Voice loop setup incomplete', "Hook: $hookResult. Start at sign-in: $(if ($autoOk) { 'on' } else { 'failed' }). See the voice log.", 'Warning')
+        }
+    } elseif (-not (Test-VoiceHook)) {
+        $notify.ShowBalloonTip(8000, 'Claude Code hook missing', 'Claude replies will not be spoken. Right-click the icon and choose "Add the Claude Code hook".', 'Warning')
+    }
+    $missing = @(Get-VoiceMissing $root)
+    if ($missing.Count) {
+        Write-TrayLog ("missing: " + ($missing -join ' | '))
+        $notify.ShowBalloonTip(8000, 'Voice loop: speech tools missing', (($missing | ForEach-Object { ($_ -split ':')[0] }) -join ', ') + '. See the voice log or run setup.ps1.', 'Warning')
+    }
+}
+
 try { [Windows.Forms.Application]::Run() }
-finally { $notify.Visible = $false; $notify.Dispose(); $single.ReleaseMutex() }
+catch { Write-TrayLog "stopped by error: $_"; throw }
+finally { Write-TrayLog 'exited'; $notify.Visible = $false; $notify.Dispose(); $single.ReleaseMutex() }

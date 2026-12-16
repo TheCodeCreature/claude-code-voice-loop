@@ -14,10 +14,25 @@
 
   CLAUDE_SPEAK=0   mute everything (no speech, no mic)
   CLAUDE_LISTEN=0  speak only, never open the mic
+  CLAUDE_TRAY=0    don't restart the tray icon when it isn't running
   CLAUDE_MIC       DirectShow mic name (default: whichever mic Windows has as default; if it
                    won't open, listen.ps1 falls back to the best mic present)
 #>
 $ErrorActionPreference = 'Stop'
+
+# Bring the tray back if it isn't running (crash, exit, sleep, never started). It holds the
+# 'Local\ClaudeVoiceTray' mutex while it runs, so the check is one handle lookup. This comes before
+# the mute checks below, so the tray's "Speak replies" switch is always there to turn speech back on.
+if ($env:CLAUDE_TRAY -ne '0') {
+    try {
+        $trayMutex = $null
+        if ([Threading.Mutex]::TryOpenExisting('Local\ClaudeVoiceTray', [ref]$trayMutex)) { $trayMutex.Dispose() }
+        else {
+            Start-Process powershell.exe -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -NoSetup' -f (Join-Path $PSScriptRoot 'tray.ps1'))
+        }
+    } catch {}
+}
+
 if ($env:CLAUDE_SPEAK -eq '0') { exit 0 }
 # The tray menu's "Speak replies" switch: this flag mutes everything, like CLAUDE_SPEAK=0.
 if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'claude-voice\speak-off')) { exit 0 }
